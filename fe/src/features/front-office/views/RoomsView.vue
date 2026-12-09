@@ -1,23 +1,23 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import {
-  BedDouble,
-  Check,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Ellipsis,
-  Grid2X2,
-  List,
-  Search,
-  Sparkles,
-  X,
-} from '@lucide/vue'
-import { housekeepingCleaningRooms, housekeepingReadyRooms, housekeepingRooms, reservations } from '@/features/front-office/stores/reservations'
-import { housekeepingRooms as floorRooms, maintenanceRequests } from '@/features/housekeeping/stores/housekeeping'
-import { adminRecords } from '@/features/admin/adminData'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { BedDouble, Building, CalendarDays, CalendarRange, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Info, LayoutGrid, List, Search, Table, X } from '@lucide/vue'
+import { useRouter } from 'vue-router'
+import { can } from '@/features/auth/session'
+import { blockOn, roomDiscrepancies } from '@/features/front-office/roomBoard'
+import type { Reservation } from '@/features/front-office/stores/reservations'
+import RoomDiary from '@/features/front-office/components/RoomDiary.vue'
+import RoomAvailabilityGrid from '@/features/front-office/components/RoomAvailabilityGrid.vue'
+import RoomFloorPlan from '@/features/front-office/components/RoomFloorPlan.vue'
+import RoomDiscrepancies from '@/features/front-office/components/RoomDiscrepancies.vue'
+import RoomTypeSummary from '@/features/front-office/components/RoomTypeSummary.vue'
+import { dateKey, housekeepingCleaningRooms, housekeepingReadyRooms, housekeepingRooms, reservations } from '@/features/front-office/stores/reservations'
+import { guestServiceRequests, housekeepingRooms as floorRooms, maintenanceRequests, roomStatusCode, roomStatusCodes, type GuestServiceRequest } from '@/features/housekeeping/stores/housekeeping'
+import { api } from '@/api/frontOffice'
+import { saveAndReload } from '@/features/front-office/stores/frontOfficeData'
+import { businessDate } from '@/features/front-office/stores/nightAudit'
+import { formatHotelDate } from '@/utils/time'
 
-type RoomStatus = 'Available' | 'Reserved' | 'Cleaning' | 'Dirty' | 'Inspection' | 'Occupied' | 'Out of service'
+type RoomStatus = 'Available' | 'Reserved' | 'Cleaning' | 'Dirty' | 'Pick up' | 'Inspection' | 'Occupied' | 'Out of service' | 'Out of order'
 type Room = {
   number: string
   type: string
@@ -25,82 +25,41 @@ type Room = {
   status: RoomStatus
 }
 
-function toDateKey(date: Date) {
-  const year = date.getFullYear()
-  const month = String(date.getMonth() + 1).padStart(2, '0')
-  const day = String(date.getDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
-}
 function formatDate(value: string) {
-  return new Date(`${value}T12:00:00`).toLocaleDateString('en-SG', { day: 'numeric', month: 'short', year: 'numeric' })
+  return formatHotelDate(value, { day: 'numeric', month: 'short', year: 'numeric' })
 }
 
-const today = toDateKey(new Date())
+const today = businessDate.value
 
-function createSampleRooms(): Room[] {
-  return Array.from({ length: 4 }, (_, floorIndex) => {
-    const floor = floorIndex + 1
-    return Array.from({ length: 15 }, (_, roomIndex) => {
-      const number = `${floor}${String(roomIndex + 1).padStart(2, '0')}`
-      const floorRoom = floorRooms.value.find((room) => room.number === number)
-      const sampleRoom: Room = {
-        number,
-        type: floorRoom?.type || 'Standard',
-        floor,
-        status: 'Available',
-      }
-      return sampleRoom
-    })
-  }).flat()
-}
-
-const rooms = ref<Room[]>(createSampleRooms())
-const roomStatusBulletin = computed(() => rooms.value.map((room) => {
-  const roomStays = reservations.value.filter((stay) => stay.room === room.number && !['Cancelled', 'No show', 'Checked out'].includes(stay.status))
-  const arriving = roomStays.find((stay) => stay.checkIn === today && stay.status !== 'In house')
-  const staying = roomStays.find((stay) => stay.status === 'In house' && stay.checkIn <= today && stay.checkOut > today)
-  const departing = roomStays.find((stay) => stay.checkOut === today)
-  const currentStay = staying || arriving || departing
-  const rateRecord = adminRecords.roomRates.find((rate) => rate.from <= today && rate.to >= today
-    && (rate.roomType.toLowerCase().startsWith(room.type.toLowerCase()) || room.type.toLowerCase().startsWith(rate.roomType.toLowerCase())))
-  const maintenance = maintenanceRequests.value.some((request) => request.room === room.number && request.status !== 'Completed')
-  const floorRoom = floorRooms.value.find((item) => item.number === room.number)
-  let status: RoomStatus = 'Available'
-  if (maintenance || floorRoom?.outOfService) status = 'Out of service'
-  else if (staying || floorRoom?.occupancy === 'Occupied') status = 'Occupied'
-  else if (housekeepingCleaningRooms.value.includes(room.number) || floorRoom?.taskState === 'Cleaning') status = 'Cleaning'
-  else if (housekeepingRooms.value.includes(room.number) || floorRoom?.taskState === 'Dirty') status = 'Dirty'
-  else if (floorRoom?.taskState === 'Inspection') status = 'Inspection'
-  else if (arriving || departing) status = 'Reserved'
-  return {
-    ...room,
-    status,
-    rate: currentStay ? currentStay.rate : rateRecord ? Number(rateRecord.amount) : undefined,
-    arriving: arriving ? `${arriving.guest} · ${arriving.arrivalTime}` : '—',
-    staying: staying?.guest || '—',
-    departing: departing?.guest || '—',
-  }
-}))
-
-const roomStatuses: RoomStatus[] = ['Available', 'Reserved', 'Occupied', 'Cleaning', 'Dirty', 'Inspection', 'Out of service']
-const roomUpdatableStatuses: RoomStatus[] = ['Available', 'Occupied', 'Cleaning', 'Dirty', 'Inspection', 'Out of service']
+// Rooms come from the API (via the housekeeping store); their status is the server's combined room status.
+const rooms = computed<Room[]>(() => floorRooms.value.map((room) => ({ number: room.number, type: room.type, floor: room.floor, status: 'Available' })))
+// Order of the house status bar and filter chips: sellable first, then in use, then housekeeping, then blocked.
+const roomStatuses: RoomStatus[] = ['Available', 'Reserved', 'Occupied', 'Inspection', 'Cleaning', 'Pick up', 'Dirty', 'Out of service', 'Out of order']
+// Out of service (OOS) follows an open maintenance job, so it is not set by hand; Out of order (OOO) is.
+const roomUpdatableStatuses: RoomStatus[] = ['Available', 'Occupied', 'Cleaning', 'Dirty', 'Pick up', 'Inspection', 'Out of order']
 type RoomFilter = 'All rooms' | RoomStatus
 const activeFilter = ref<RoomFilter>('All rooms')
-const activeFloor = ref('All floors')
 const activeRoomType = ref('All room types')
-const viewMode = ref<'grid' | 'table'>('grid')
+// Rack, floor plan and list show the rooms on the chosen date; the diary and availability look two weeks ahead.
+type ViewMode = 'rack' | 'floor' | 'list' | 'diary' | 'availability' | 'types' | 'discrepancies'
+const VIEWS: { key: ViewMode; label: string; icon: typeof List }[] = [
+  { key: 'rack', label: 'Rack', icon: LayoutGrid }, { key: 'floor', label: 'Floor plan', icon: Building }, { key: 'list', label: 'List', icon: List },
+  { key: 'diary', label: 'Diary', icon: CalendarRange }, { key: 'availability', label: 'Availability', icon: Table }, { key: 'types', label: 'Room types', icon: BedDouble },
+  { key: 'discrepancies', label: 'Discrepancies', icon: CircleAlert },
+]
+const viewMode = ref<ViewMode>('rack')
+const discrepancyCount = computed(() => roomDiscrepancies(floorRooms.value, reservations.value, today).length)
 const dateMode = ref<'today' | 'specific' | 'range'>('today')
 const specificDate = ref(today)
 const rangeStart = ref(today)
 const rangeEnd = ref(today)
 const search = ref('')
-const sortBy = ref('Room number')
 const selectedRoom = ref<Room | null>(null)
-const roomMenu = ref('')
 const roomStatusError = ref('')
 const roomNotice = ref('')
+const showCodes = ref(false)
 const page = ref(1)
-const pageSize = computed(() => viewMode.value === 'grid' ? 30 : 8)
+const LIST_PAGE_SIZE = 20
 
 const dateWindow = computed(() => {
   if (dateMode.value === 'specific') return { from: specificDate.value || today, to: specificDate.value || today }
@@ -111,18 +70,74 @@ const dateWindow = computed(() => {
   }
   return { from: today, to: today }
 })
+const dateHeading = computed(() => {
+  if (dateMode.value === 'today') return `Today, ${formatHotelDate(today, { weekday: 'long', day: 'numeric', month: 'long' })}`
+  if (dateWindow.value.from === dateWindow.value.to) return formatHotelDate(dateWindow.value.from, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
+  return `${formatDate(dateWindow.value.from)} to ${formatDate(dateWindow.value.to)}`
+})
+
+// Date stepper: one day at a time, a calendar on the date itself, or a range.
+function shiftDate(value: string, days: number) {
+  const date = new Date(`${value}T12:00:00`)
+  date.setDate(date.getDate() + days)
+  return dateKey(date)
+}
+const shownDate = computed(() => dateMode.value === 'specific' ? specificDate.value || today : today)
+const shownDateLabel = computed(() => {
+  const label = formatHotelDate(shownDate.value, { weekday: 'short', day: 'numeric', month: 'short', year: shownDate.value.slice(0, 4) === today.slice(0, 4) ? undefined : 'numeric' })
+  return shownDate.value === today ? `Today, ${label}` : label
+})
+function showDay(value: string) {
+  if (!value) return
+  if (value === today) {
+    dateMode.value = 'today'
+    specificDate.value = today
+  } else {
+    specificDate.value = value
+    dateMode.value = 'specific'
+  }
+}
+function stepDay(days: number) {
+  showDay(shiftDate(shownDate.value, days))
+}
+const dayInput = ref<HTMLInputElement | null>(null)
+function openDayPicker() {
+  const input = dayInput.value
+  if (!input) return
+  try { input.showPicker() } catch { input.focus() }
+}
+function toggleRange() {
+  if (dateMode.value === 'range') {
+    showDay(rangeStart.value || today)
+    return
+  }
+  rangeStart.value = shownDate.value
+  rangeEnd.value = shiftDate(shownDate.value, 1)
+  dateMode.value = 'range'
+}
 
 function roomStatusFor(room: Room): RoomStatus {
-  const maintenance = maintenanceRequests.value.some((request) => request.room === room.number && request.status !== 'Completed')
   const floorRoom = floorRooms.value.find((item) => item.number === room.number)
-  if (maintenance || floorRoom?.outOfService || room.status === 'Out of service') return 'Out of service'
-  const checkedInStay = reservations.value.find((reservation) => reservation.room === room.number
-    && reservation.status === 'In house'
-    && reservation.checkIn <= dateWindow.value.to
-    && reservation.checkOut > dateWindow.value.from)
-  if (checkedInStay || floorRoom?.occupancy === 'Occupied') return 'Occupied'
+  const serverCode = floorRoom?.statusCode
+  // For today the server's combined code (from the database) decides blocked and occupied,
+  // so the board, the badge and the room panel always agree.
+  if (serverCode && dateWindow.value.from === today && dateWindow.value.to === today) {
+    if (serverCode === 'OOO') return 'Out of order'
+    if (serverCode === 'OOS') return 'Out of service'
+    if (serverCode === 'OI' || serverCode === 'OC' || serverCode === 'OD') return 'Occupied'
+  } else {
+    const block = floorRoom ? blockOn(floorRoom, dateWindow.value.from) : undefined
+    if (floorRoom?.outOfService || block?.kind === 'Out of order') return 'Out of order'
+    if (block?.kind === 'Out of service') return 'Out of service'
+    const checkedInStay = reservations.value.find((reservation) => reservation.room === room.number
+      && reservation.status === 'In house'
+      && reservation.checkIn <= dateWindow.value.to
+      && reservation.checkOut > dateWindow.value.from)
+    if (checkedInStay) return 'Occupied'
+  }
   if (housekeepingCleaningRooms.value.includes(room.number) || floorRoom?.taskState === 'Cleaning') return 'Cleaning'
   if (housekeepingRooms.value.includes(room.number) || floorRoom?.taskState === 'Dirty') return 'Dirty'
+  if (floorRoom?.taskState === 'Pick up') return 'Pick up'
   if (floorRoom?.taskState === 'Inspection') return 'Inspection'
   const reservation = reservations.value.find((item) => item.room === room.number
     && !['Cancelled', 'No show', 'Checked out'].includes(item.status)
@@ -132,267 +147,420 @@ function roomStatusFor(room: Room): RoomStatus {
   return 'Available'
 }
 
-function roomGuestFor(room: Room) {
-  return roomReservationFor(room)?.guest || '—'
-}
-
 function roomReservationFor(room: Room) {
   return reservations.value.find((reservation) => reservation.room === room.number
     && !['Cancelled', 'No show', 'Checked out'].includes(reservation.status)
     && reservation.checkIn <= dateWindow.value.to && reservation.checkOut > dateWindow.value.from)
 }
+function roomGuestFor(room: Room) {
+  return roomReservationFor(room)?.guest || '—'
+}
 function roomStayDatesFor(room: Room) {
   const reservation = roomReservationFor(room)
   return reservation ? `${formatDate(reservation.checkIn)} – ${formatDate(reservation.checkOut)}` : ''
 }
+// What a rack slot says under the number: who is in it, or what kind of room it is.
+function slotDetail(room: Room) {
+  const status = roomStatusFor(room)
+  return status === 'Occupied' || status === 'Reserved' ? roomGuestFor(room) : room.type
+}
 
+const statusByRoom = computed(() => new Map(rooms.value.map((room) => [room.number, roomStatusFor(room)])))
 const counts = computed(() => {
-  const statuses = rooms.value.map(roomStatusFor)
-  return {
-    total: rooms.value.length,
-    Available: statuses.filter((status) => status === 'Available').length,
-    Reserved: statuses.filter((status) => status === 'Reserved').length,
-    Cleaning: statuses.filter((status) => status === 'Cleaning').length,
-    Dirty: statuses.filter((status) => status === 'Dirty').length,
-    Inspection: statuses.filter((status) => status === 'Inspection').length,
-    Occupied: statuses.filter((status) => status === 'Occupied').length,
-    'Out of service': statuses.filter((status) => status === 'Out of service').length,
-  }
+  const statuses = [...statusByRoom.value.values()]
+  return Object.fromEntries([
+    ['total', rooms.value.length],
+    ...roomStatuses.map((status) => [status, statuses.filter((item) => item === status).length]),
+  ]) as Record<'total' | RoomStatus, number>
 })
 
 const roomTypes = computed(() => ['All room types', ...new Set(rooms.value.map((room) => room.type))])
-function floorLabel(floor: number) {
-  const ordinal = floor === 1 ? 'st' : floor === 2 ? 'nd' : floor === 3 ? 'rd' : 'th'
-  return `${floor}${ordinal} Floor`
-}
-
-const floors = computed(() => ['All floors', ...new Set(rooms.value.map((room) => floorLabel(room.floor))).values()])
 
 const filteredRooms = computed(() => {
   const query = search.value.trim().toLowerCase()
   return rooms.value
-    .filter((room) => activeFilter.value === 'All rooms' || roomStatusFor(room) === activeFilter.value)
-    .filter((room) => activeFloor.value === 'All floors' || floorLabel(room.floor) === activeFloor.value)
+    .filter((room) => activeFilter.value === 'All rooms' || statusByRoom.value.get(room.number) === activeFilter.value)
     .filter((room) => activeRoomType.value === 'All room types' || room.type === activeRoomType.value)
-    .filter((room) => !query || [room.number, room.type, roomGuestFor(room), roomStatusFor(room)].some((value) => value.toLowerCase().includes(query)))
-    .sort((a, b) => (sortBy.value === 'Room number' ? a.number.localeCompare(b.number) : a.type.localeCompare(b.type)))
+    .filter((room) => !query || [room.number, room.type, roomGuestFor(room), statusByRoom.value.get(room.number) || ''].some((value) => value.toLowerCase().includes(query)))
+    .sort((a, b) => a.number.localeCompare(b.number, undefined, { numeric: true }))
 })
-const visibleRooms = computed(() => filteredRooms.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value))
-const pageCount = computed(() => Math.max(1, Math.ceil(filteredRooms.value.length / pageSize.value)))
-const displayRange = computed(() => filteredRooms.value.length === 0 ? '0' : `${(page.value - 1) * pageSize.value + 1}–${Math.min(page.value * pageSize.value, filteredRooms.value.length)}`)
+
+// The rack groups rooms by floor, like the slotted board a front desk used to keep on the wall.
+const floorsOnRack = computed(() => {
+  const byFloor = new Map<number, Room[]>()
+  for (const room of filteredRooms.value) byFloor.set(room.floor, [...(byFloor.get(room.floor) || []), room])
+  return [...byFloor.entries()].sort(([a], [b]) => a - b).map(([floor, floorList]) => {
+    const types = [...new Set(rooms.value.filter((room) => room.floor === floor).map((room) => room.type))]
+    const ready = floorList.filter((room) => statusByRoom.value.get(room.number) === 'Available').length
+    return { floor, rooms: floorList, types: types.join(' and '), ready }
+  })
+})
+
+const listRooms = computed(() => filteredRooms.value.slice((page.value - 1) * LIST_PAGE_SIZE, page.value * LIST_PAGE_SIZE))
+const pageCount = computed(() => Math.max(1, Math.ceil(filteredRooms.value.length / LIST_PAGE_SIZE)))
 watch(pageCount, (totalPages) => {
   if (page.value > totalPages) page.value = totalPages
 })
+watch([activeFilter, activeRoomType, search, dateMode], () => { page.value = 1 })
 
 function setFilter(filter: RoomFilter) {
-  activeFilter.value = filter
-  page.value = 1
+  activeFilter.value = activeFilter.value === filter ? 'All rooms' : filter
 }
 
-function statusClass(status: RoomStatus) {
-  return {
-    Available: 'bg-[#e8f2eb] text-[#3d7553]',
-    Reserved: 'bg-[#e9f1f6] text-[#4d6e83]',
-    Cleaning: 'bg-[#eaf1f8] text-[#4d6e90]',
-    Dirty: 'bg-[#f7f0e3] text-[#96733b]',
-    Inspection: 'bg-[#f1ebf7] text-[#765b91]',
-    Occupied: 'bg-[#edf0f3] text-[#586875]',
-    'Out of service': 'bg-[#f6eaea] text-[#a25454]',
-  }[status]
+/** One colour family per status, shared by the slot bar, the status bar and the filter chips. */
+const statusTone: Record<RoomStatus, string> = {
+  Available: '[--tone:#1f7a55] [--tone-soft:#e6f3ec]',
+  Reserved: '[--tone:#1d6e78] [--tone-soft:#e3f1f3]',
+  Occupied: '[--tone:#36588a] [--tone-soft:#e8eef7]',
+  Inspection: '[--tone:#6a4a9c] [--tone-soft:#efe9f7]',
+  Cleaning: '[--tone:#a8650a] [--tone-soft:#fbf0de]',
+  'Pick up': '[--tone:#a8650a] [--tone-soft:#fbf0de]',
+  Dirty: '[--tone:#9a5a00] [--tone-soft:#fcebd2]',
+  'Out of service': '[--tone:#b4233c] [--tone-soft:#fbe7ea]',
+  'Out of order': '[--tone:#7a1426] [--tone-soft:#f6dde2]',
+}
+const statusHint: Record<RoomStatus, string> = {
+  Available: 'Clean and empty. Can be given to a guest.',
+  Reserved: 'Held for a booking that has not checked in yet.',
+  Occupied: 'A guest is checked in.',
+  Inspection: 'Cleaned. Waiting for a supervisor to inspect.',
+  Cleaning: 'Housekeeping is cleaning the room now.',
+  'Pick up': 'Needs a quick touch-up before it can be sold.',
+  Dirty: 'Guest has left. Needs cleaning.',
+  'Out of service': 'Has an open maintenance job. Close the job before selling the room.',
+  'Out of order': 'Taken out of inventory. Do not sell.',
 }
 
-function statusDotClass(status: RoomStatus) {
-  return {
-    Available: 'bg-[#54a477]',
-    Reserved: 'bg-[#6f94aa]',
-    Cleaning: 'bg-[#7699bd]',
-    Dirty: 'bg-[#c69d52]',
-    Inspection: 'bg-[#957db0]',
-    Occupied: 'bg-[#8797a1]',
-    'Out of service': 'bg-[#bc7373]',
-  }[status]
-}
-
-function statusTextClass(status: RoomStatus) {
-  return {
-    Available: 'text-[#467555]',
-    Reserved: 'text-[#4d6e83]',
-    Cleaning: 'text-[#4d6e90]',
-    Dirty: 'text-[#8e6b33]',
-    Inspection: 'text-[#765b91]',
-    Occupied: 'text-[#586875]',
-    'Out of service': 'text-[#9a5555]',
-  }[status]
-}
-
-function roomCardClass(status: RoomStatus) {
-  return {
-    Available: 'room-card-available',
-    Reserved: 'room-card-reserved',
-    Cleaning: 'room-card-cleaning',
-    Dirty: 'room-card-dirty',
-    Inspection: 'room-card-inspection',
-    Occupied: 'room-card-occupied',
-    'Out of service': 'room-card-maintenance',
-  }[status]
-}
-
-function openRoom(room: Room) {
+const drawerClose = ref<HTMLButtonElement | null>(null)
+let lastTrigger: HTMLElement | null = null
+function openRoom(room: Room, event?: Event) {
+  lastTrigger = (event?.currentTarget as HTMLElement) || null
   selectedRoom.value = { ...room, status: roomStatusFor(room) }
-  roomMenu.value = ''
   roomStatusError.value = ''
+  nextTick(() => drawerClose.value?.focus())
 }
-
-function setRoomStatus(status: RoomStatus) {
-  if (!selectedRoom.value) return
-  const room = rooms.value.find((item) => item.number === selectedRoom.value?.number)
-  const floorRoom = floorRooms.value.find((item) => item.number === room?.number)
-  if (!room || !floorRoom) return
-  roomStatusError.value = ''
-  if (status === 'Reserved') return
-  const hasOpenMaintenance = maintenanceRequests.value.some((request) => request.room === room.number && request.status !== 'Completed')
-  if (hasOpenMaintenance && status !== 'Out of service') {
-    roomStatusError.value = 'This room has an open maintenance request. Resolve it before changing the room status.'
-    return
-  }
-  room.status = status
-  floorRoom.outOfService = status === 'Out of service'
-  if (status === 'Occupied') {
-    floorRoom.occupancy = 'Occupied'
-    floorRoom.taskState = 'Clean'
-  } else if (status === 'Cleaning' || status === 'Dirty' || status === 'Inspection') {
-    floorRoom.occupancy = 'Vacant'
-    floorRoom.taskState = status
-  } else if (status === 'Available') {
-    floorRoom.occupancy = 'Vacant'
-    floorRoom.taskState = 'Clean'
-  } else if (status === 'Out of service') {
-    floorRoom.occupancy = 'Vacant'
-  }
-  floorRoom.updatedAt = new Date().toLocaleTimeString('en-PH', { hour: '2-digit', minute: '2-digit' })
-  housekeepingRooms.value = housekeepingRooms.value.filter((number) => number !== room.number)
-  housekeepingCleaningRooms.value = housekeepingCleaningRooms.value.filter((number) => number !== room.number)
-  housekeepingReadyRooms.value = housekeepingReadyRooms.value.filter((number) => number !== room.number)
-  if (status === 'Dirty') housekeepingRooms.value.push(room.number)
-  if (status === 'Cleaning') housekeepingCleaningRooms.value.push(room.number)
-  if (status === 'Available') housekeepingReadyRooms.value.push(room.number)
-  roomNotice.value = `Room ${room.number} updated to ${status.toLowerCase()}.`
-  page.value = 1
+function closeRoom() {
   selectedRoom.value = null
+  nextTick(() => lastTrigger?.focus())
+}
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && selectedRoom.value) closeRoom()
+}
+onMounted(() => window.addEventListener('keydown', onKeydown))
+onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+
+function serviceRequestFor(roomNumber: string) {
+  return floorRooms.value.find((item) => item.number === roomNumber)?.serviceRequest
+}
+function showNotice(message: string) {
+  roomNotice.value = message
   window.setTimeout(() => { roomNotice.value = '' }, 4500)
 }
+// DND / MUR are guest requests, so they can only be set while a guest is in the room.
+async function setServiceRequest(code: GuestServiceRequest | null) {
+  const floorRoom = floorRooms.value.find((item) => item.number === selectedRoom.value?.number)
+  if (!floorRoom?.id) return
+  const roomId = floorRoom.id
+  roomStatusError.value = await saveAndReload(() => api.updateRoom(roomId, { service_request: code }))
+  if (roomStatusError.value) return
+  showNotice(code ? `Room ${floorRoom.number} marked ${guestServiceRequests.find((item) => item.code === code)?.label.toLowerCase()}.` : `Guest request cleared for room ${floorRoom.number}.`)
+}
 
+const router = useRouter()
+const panelRoom = computed(() => floorRooms.value.find((item) => item.number === selectedRoom.value?.number))
+const HOLDING_STAYS = ['Pending', 'Confirmed', 'Clash', 'In house']
+const upcomingStays = computed(() => reservations.value
+  .filter((reservation) => reservation.room === selectedRoom.value?.number && HOLDING_STAYS.includes(reservation.status) && reservation.checkOut > today)
+  .sort((a, b) => a.checkIn.localeCompare(b.checkIn)).slice(0, 5))
+const panelBlocks = computed(() => (panelRoom.value?.blocks || []).filter((block) => block.endsOn > today))
+
+// Room notes: anything the desk should know about the room itself (connecting door, view, a fault being watched).
+const notesDraft = ref('')
+watch(() => selectedRoom.value?.number, () => {
+  notesDraft.value = panelRoom.value?.notes || ''
+  blockDraft.value = { kind: 'Out of order', startsOn: shownDate.value, lastNight: shownDate.value, reason: '' }
+  assignReason.value = ''
+  showBlockForm.value = false
+})
+async function saveNotes() {
+  const roomId = panelRoom.value?.id
+  if (!roomId) return
+  roomStatusError.value = await saveAndReload(() => api.updateRoom(roomId, { notes: notesDraft.value.trim() || '' }))
+  if (!roomStatusError.value) showNotice(`Notes saved for room ${panelRoom.value?.number}.`)
+}
+
+// Room blocking: house use, out of order or out of service for a run of nights, with a reason.
+const showBlockForm = ref(false)
+const blockDraft = ref({ kind: 'Out of order' as 'House use' | 'Out of order' | 'Out of service', startsOn: today, lastNight: today, reason: '' })
+const blockSaving = ref(false)
+async function saveBlock() {
+  const roomId = panelRoom.value?.id
+  const draft = blockDraft.value
+  if (!roomId) return
+  if (!draft.startsOn || !draft.lastNight || draft.lastNight < draft.startsOn) return void (roomStatusError.value = 'Choose the first and last night of the block.')
+  if (!draft.reason.trim()) return void (roomStatusError.value = 'Give a reason for the block.')
+  blockSaving.value = true
+  roomStatusError.value = ''
+  let affected: string[] = []
+  roomStatusError.value = await saveAndReload(async () => {
+    affected = (await api.createRoomBlock(roomId, { kind: draft.kind, starts_on: draft.startsOn, ends_on: shiftDate(draft.lastNight, 1), reason: draft.reason.trim() })).affected_reservations
+  }, 'The room could not be blocked for those dates.')
+  blockSaving.value = false
+  if (roomStatusError.value) return
+  showBlockForm.value = false
+  showNotice(affected.length ? `Room ${panelRoom.value?.number} blocked. Move these bookings to another room: ${affected.join(', ')}.` : `Room ${panelRoom.value?.number} blocked (${draft.kind.toLowerCase()}).`)
+}
+async function releaseBlock(blockId: number) {
+  roomStatusError.value = await saveAndReload(() => api.releaseRoomBlock(blockId), 'The block could not be released.')
+  if (!roomStatusError.value) showNotice(`Block released. Room ${panelRoom.value?.number} can be sold again.`)
+}
+
+// Room assignment: arrivals on the date shown that have no room yet, if this room is free for their whole stay.
+const UPGRADE_REASONS = ['Complimentary upgrade', 'Booked room type not available', 'Paid upgrade', 'Guest request · rate unchanged'] as const
+const assignReason = ref('')
+const assignSaving = ref<string | null>(null)
+function roomFreeFor(reservation: Reservation) {
+  const room = panelRoom.value
+  if (!room) return false
+  const blocked = (room.blocks || []).some((block) => block.startsOn < reservation.checkOut && block.endsOn > reservation.checkIn)
+  return !blocked && !room.outOfService && !reservations.value.some((other) => other.id !== reservation.id && other.room === room.number
+    && HOLDING_STAYS.includes(other.status) && other.checkIn < reservation.checkOut && other.checkOut > reservation.checkIn)
+}
+const assignCandidates = computed(() => {
+  const room = panelRoom.value
+  if (!room || !can('manage-reservations')) return []
+  const date = dateWindow.value.from
+  return reservations.value
+    .filter((reservation) => ['Pending', 'Confirmed'].includes(reservation.status) && reservation.room === 'Unassigned' && reservation.checkIn <= date && reservation.checkOut > date && roomFreeFor(reservation))
+    .sort((a, b) => Number(a.roomType !== room.type) - Number(b.roomType !== room.type) || a.checkIn.localeCompare(b.checkIn) || a.guest.localeCompare(b.guest))
+    .slice(0, 8)
+})
+async function assignHere(reservation: Reservation) {
+  const room = panelRoom.value
+  if (!room?.id || !reservation.apiId) return
+  const otherType = reservation.roomType !== room.type
+  if (otherType && !assignReason.value) return void (roomStatusError.value = `Room ${room.number} is a ${room.type}, not ${reservation.roomType}. Choose an upgrade reason first.`)
+  const roomId = room.id
+  const reservationId = reservation.apiId
+  assignSaving.value = reservation.id
+  roomStatusError.value = await saveAndReload(() => api.assignRoom(reservationId, roomId, otherType ? assignReason.value : undefined), 'The room could not be assigned.')
+  assignSaving.value = null
+  if (!roomStatusError.value) showNotice(`Room ${room.number} assigned to ${reservation.guest} (${reservation.id}).`)
+}
+function openBookingAtDesk(reservation: Reservation) {
+  void router.push({ path: '/front-desk', query: { tab: 'desk', open: reservation.id } })
+}
+function openRoomByNumber(number: string, event?: Event) {
+  const room = rooms.value.find((item) => item.number === number)
+  if (room) openRoom(room, event)
+}
+async function setRoomStatus(status: RoomStatus) {
+  if (!selectedRoom.value) return
+  const floorRoom = floorRooms.value.find((item) => item.number === selectedRoom.value?.number)
+  if (!floorRoom?.id) return
+  roomStatusError.value = ''
+  if (status === 'Reserved') return
+  const hasOpenMaintenance = maintenanceRequests.value.some((request) => request.room === floorRoom.number && request.status !== 'Completed')
+  if (hasOpenMaintenance && status !== 'Out of order') {
+    roomStatusError.value = 'This room has an open maintenance request. Close the request in Housekeeping & Maintenance first.'
+    return
+  }
+  const changes: Parameters<typeof api.updateRoom>[1] = { is_out_of_service: status === 'Out of order' }
+  if (status === 'Occupied') Object.assign(changes, { housekeeping_occupancy: 'Occupied', housekeeping_status: 'Clean' })
+  else if (status === 'Cleaning' || status === 'Dirty' || status === 'Pick up' || status === 'Inspection') Object.assign(changes, { housekeeping_occupancy: 'Vacant', housekeeping_status: status })
+  else if (status === 'Available') Object.assign(changes, { housekeeping_occupancy: 'Vacant', housekeeping_status: 'Clean' })
+  const roomId = floorRoom.id
+  roomStatusError.value = await saveAndReload(() => api.updateRoom(roomId, changes))
+  if (roomStatusError.value) return
+  showNotice(`Room ${floorRoom.number} set to ${status.toLowerCase()}.`)
+  closeRoom()
+}
 </script>
 
 <template>
-  <section>
-
-
-    <div v-if="roomNotice" role="status" aria-live="polite" class=" flex items-center gap-2 rounded-md border border-[#d8e7db] bg-[#f1f7f1] px-3 py-2 text-[10px] text-[#47704f]"><Check :size="14" />{{ roomNotice }}</div>
-
-    <div class=" flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 class="text-[16px] font-semibold tracking-[-0.015em] text-[#26353d]">Rooms</h2>
-      </div>
-      <div class="flex items-center gap-3">
-        <div class="flex items-center rounded-md border border-[#e3e6e1] bg-white p-0.5" role="group" aria-label="Room view">
-          <button class="view-toggle" :class="viewMode === 'table' ? 'view-toggle-active' : ''" :aria-pressed="viewMode === 'table'" @click="viewMode = 'table'; page = 1"><List :size="14" /> <span>Table</span></button>
-          <button class="view-toggle" :class="viewMode === 'grid' ? 'view-toggle-active' : ''" :aria-pressed="viewMode === 'grid'" @click="viewMode = 'grid'; page = 1"><Grid2X2 :size="13" /> <span>Grid</span></button>
+  <section class="[--plum:#35004b] [--plum-soft:#f1e9f5] [--ink:#22182a] [--muted:#675e70] [--line:#e6e0eb] [--canvas:#f7f5f9] text-[var(--ink)] [&_button:focus-visible]:outline-2 [&_button:focus-visible]:outline-[var(--plum)] [&_button:focus-visible]:outline-offset-[2px] [&_select:focus-visible]:outline-2 [&_select:focus-visible]:outline-[var(--plum)] [&_select:focus-visible]:outline-offset-[2px] [&_input:focus-visible]:outline-2 [&_input:focus-visible]:outline-[var(--plum)] [&_input:focus-visible]:outline-offset-[2px]">
+    <header class="flex flex-wrap items-center justify-between gap-[16px]">
+      <h1 class="text-3xl font-bold tracking-[-0.02em] text-[var(--plum)] leading-[1.15] max-[640px]:text-2xl">Manage Rooms</h1>
+      <div class="flex flex-wrap items-center gap-[10px]">
+        <div v-if="dateMode !== 'range'" class="inline-flex items-stretch overflow-hidden border border-[var(--line)] rounded-sm bg-white [&>button]:flex [&>button]:items-center [&>button]:px-[9px] [&>button]:text-[var(--muted)] [&>button:hover]:bg-[var(--canvas)] [&>button:hover]:text-[var(--ink)]" role="group" aria-label="Date shown">
+          <button aria-label="Previous day" @click="stepDay(-1)"><ChevronLeft :size="17" /></button>
+          <button class="relative flex! cursor-pointer items-center gap-[8px] border-x border-x-[var(--line)] px-[14px]! py-[7px] text-sm font-semibold whitespace-nowrap text-[var(--ink)]! tabular-nums [&_svg]:text-[var(--plum)] [&_input]:pointer-events-none [&_input]:absolute [&_input]:inset-0 [&_input]:opacity-0" aria-label="Choose a date" @click="openDayPicker"><CalendarDays :size="16" aria-hidden="true" />{{ shownDateLabel }}<input ref="dayInput" type="date" tabindex="-1" aria-hidden="true" :value="shownDate" @change="showDay(($event.target as HTMLInputElement).value)" /></button>
+          <button aria-label="Next day" @click="stepDay(1)"><ChevronRight :size="17" /></button>
+        </div>
+        <div v-else class="flex items-center gap-[8px] text-sm text-[var(--muted)]" role="group" aria-label="Date range">
+          <label class="[&_input]:border [&_input]:border-[var(--line)] [&_input]:rounded-sm [&_input]:bg-white [&_input]:p-[6px_10px] [&_input]:text-sm [&_input]:text-[var(--ink)]"><span class="sr-only">From</span><input v-model="rangeStart" type="date" /></label>
+          <span>to</span>
+          <label class="[&_input]:border [&_input]:border-[var(--line)] [&_input]:rounded-sm [&_input]:bg-white [&_input]:p-[6px_10px] [&_input]:text-sm [&_input]:text-[var(--ink)]"><span class="sr-only">To</span><input v-model="rangeEnd" type="date" :min="rangeStart" /></label>
+        </div>
+        <button v-if="dateMode === 'specific'" class="rounded-sm px-[10px] py-[7px] text-sm font-medium whitespace-nowrap text-[var(--plum)] hover:bg-[var(--plum-soft)] aria-pressed:bg-[var(--plum-soft)]" @click="showDay(today)">Back to today</button>
+        <button class="rounded-sm px-[10px] py-[7px] text-sm font-medium whitespace-nowrap text-[var(--plum)] hover:bg-[var(--plum-soft)] aria-pressed:bg-[var(--plum-soft)]" :aria-pressed="dateMode === 'range'" @click="toggleRange">{{ dateMode === 'range' ? 'Single day' : 'Date range' }}</button>
+        <span class="h-[24px] w-px bg-[var(--line)] max-sm:hidden" aria-hidden="true" />
+        <div class="inline-flex rounded-sm bg-[var(--canvas)] p-[3px] [&_button]:inline-flex [&_button]:items-center [&_button]:gap-[6px] [&_button]:rounded-sm [&_button]:px-[12px] [&_button]:py-[6px] [&_button]:text-sm [&_button]:text-[var(--muted)] [&_button:hover]:text-[var(--ink)] [&_button[aria-pressed=true]]:bg-white [&_button[aria-pressed=true]]:font-semibold [&_button[aria-pressed=true]]:text-[var(--plum)] [&_button[aria-pressed=true]]:shadow-[0_1px_2px_rgb(34_24_42/12%)]" role="group" aria-label="Layout">
+          <button v-for="view in VIEWS" :key="view.key" :aria-pressed="viewMode === view.key" @click="viewMode = view.key"><component :is="view.icon" :size="15" aria-hidden="true" /> {{ view.label }}<span v-if="view.key === 'discrepancies' && discrepancyCount" class="rounded-[999px] bg-[#b4233c] px-[6px] text-xs font-bold text-white tabular-nums">{{ discrepancyCount }}</span></button>
         </div>
       </div>
+    </header>
+
+    <div v-if="roomNotice" role="status" aria-live="polite" class="mt-[16px] flex items-center gap-[8px] rounded-sm bg-[#e6f3ec] p-[10px_14px] text-sm text-[#17603f]"><Check :size="16" />{{ roomNotice }}</div>
+
+    <!-- House status: the whole hotel as one bar. Each part filters the rack. -->
+    <div class="mt-[22px] flex h-[14px] gap-[3px]" role="group" aria-label="Rooms by status">
+      <template v-for="status in roomStatuses" :key="`bar-${status}`">
+        <button v-if="counts[status]" class="min-w-[8px] rounded-xs bg-[var(--tone)] transition-[opacity] duration-150 ease-[ease] motion-reduce:transition-none grow-[var(--room-count)]" :class="[statusTone[status], activeFilter !== 'All rooms' && activeFilter !== status ? 'opacity-[.22]' : '']" :style="{ '--room-count': counts[status] }" :aria-label="`${counts[status]} ${status}`" :title="`${counts[status]} ${status}`" @click="setFilter(status)" />
+      </template>
+    </div>
+    <div class="mt-[12px] flex flex-wrap gap-[6px]" role="group" aria-label="Filter rooms by status">
+      <button class="inline-flex items-center gap-[7px] border border-[var(--line)] rounded-[999px] bg-white p-[5px_12px] text-sm text-[var(--ink)] [&_i]:w-[9px] [&_i]:h-[9px] [&_i]:rounded-xs [&_i]:bg-[var(--tone,_var(--plum))] [&_span]:text-[var(--muted)] [&_span]:tabular-nums hover:enabled:border-[#cbbfd6] disabled:opacity-[.45] disabled:cursor-default aria-pressed:border-[var(--plum)] aria-pressed:bg-[var(--plum-soft)] aria-pressed:font-semibold [&[aria-pressed=true]_span]:text-[var(--plum)]" :aria-pressed="activeFilter === 'All rooms'" @click="activeFilter = 'All rooms'">All rooms <span>{{ counts.total }}</span></button>
+      <button v-for="status in roomStatuses" :key="status" class="inline-flex items-center gap-[7px] border border-[var(--line)] rounded-[999px] bg-white p-[5px_12px] text-sm text-[var(--ink)] [&_i]:w-[9px] [&_i]:h-[9px] [&_i]:rounded-xs [&_i]:bg-[var(--tone,_var(--plum))] [&_span]:text-[var(--muted)] [&_span]:tabular-nums hover:enabled:border-[#cbbfd6] disabled:opacity-[.45] disabled:cursor-default aria-pressed:border-[var(--plum)] aria-pressed:bg-[var(--plum-soft)] aria-pressed:font-semibold [&[aria-pressed=true]_span]:text-[var(--plum)]" :class="statusTone[status]" :aria-pressed="activeFilter === status" :disabled="!counts[status] && activeFilter !== status" :title="statusHint[status]" @click="setFilter(status)"><i aria-hidden="true" />{{ status }} <span>{{ counts[status] }}</span></button>
     </div>
 
-    <section class="mt-4 overflow-hidden rounded-lg border border-[#e5e7e2] bg-white">
-      <header class="flex flex-wrap items-center justify-between gap-2 border-b border-[#eceee9] bg-[#fbfcfa] px-4 py-3 sm:px-5"><div><h2 class="text-[12px] font-semibold text-[#34434a]">Room status bulletin</h2><p class="mt-0.5 text-[9px] text-[#879294]">Today · {{ formatDate(today) }}</p></div><span class="text-[9px] text-[#879294]">{{ roomStatusBulletin.length }} rooms</span></header>
-      <div class="max-h-[360px] overflow-auto">
-        <table class="w-full min-w-[980px] border-collapse text-left"><thead class="sticky top-0 z-[1] bg-[#fafbf9]"><tr><th class="reservation-head pl-4">Room no.</th><th class="reservation-head">Room type</th><th class="reservation-head text-right">Room rate</th><th class="reservation-head">Room status</th><th class="reservation-head">Arriving</th><th class="reservation-head">Staying</th><th class="reservation-head pr-4">Departing</th></tr></thead><tbody><tr v-for="room in roomStatusBulletin" :key="`bulletin-${room.number}`" class="reservation-row"><td class="reservation-cell pl-4 font-semibold text-[#46565f]">{{ room.number }}</td><td class="reservation-cell text-[#5f6d74]">{{ room.type }}</td><td class="reservation-cell text-right text-[#52616a]">{{ room.rate != null ? `₱${room.rate.toFixed(2)}` : '—' }}</td><td class="reservation-cell"><span class="status-pill" :class="statusClass(room.status)">{{ room.status }}</span></td><td class="reservation-cell text-[#5f6d74]">{{ room.arriving }}</td><td class="reservation-cell text-[#5f6d74]">{{ room.staying }}</td><td class="reservation-cell pr-4 text-[#5f6d74]">{{ room.departing }}</td></tr></tbody></table>
-      </div>
-    </section>
+    <div class="mt-[20px] flex flex-wrap items-center gap-[10px]">
+      <label class="flex flex-[1_1_260px] max-w-[380px] items-center gap-[8px] border border-[var(--line)] rounded-sm bg-white p-[8px_12px] text-[var(--muted)] [&_input]:min-w-0 [&_input]:flex-1 [&_input]:bg-transparent [&_input]:text-sm [&_input]:text-[var(--ink)] [&_input]:outline-none focus-within:border-[var(--plum)] focus-within:shadow-[0_0_0_3px_var(--plum-soft)]"><Search :size="16" aria-hidden="true" /><span class="sr-only">Search rooms</span><input v-model="search" placeholder="Room number, guest, or status" /><button v-if="search" aria-label="Clear search" @click="search = ''"><X :size="14" /></button></label>
+      <label class="relative inline-flex items-center text-[var(--muted)] [&_select]:appearance-none [&_select]:border [&_select]:border-[var(--line)] [&_select]:rounded-sm [&_select]:bg-white [&_select]:p-[8px_34px_8px_12px] [&_select]:text-sm [&_select]:text-[var(--ink)] [&_svg]:absolute [&_svg]:right-[10px] [&_svg]:pointer-events-none"><span class="sr-only">Room type</span><select v-model="activeRoomType"><option v-for="type in roomTypes" :key="type">{{ type }}</option></select><ChevronDown :size="15" aria-hidden="true" /></label>
+      <button class="ml-[auto] inline-flex items-center gap-[6px] rounded-sm p-[8px_10px] text-sm text-[var(--plum)] hover:bg-[var(--plum-soft)] aria-expanded:bg-[var(--plum-soft)] max-[640px]:ml-[0]" :aria-expanded="showCodes" aria-controls="status-codes" @click="showCodes = !showCodes"><Info :size="15" /> Status codes</button>
+    </div>
+    <dl v-if="showCodes" id="status-codes" class="mt-[10px] grid grid-cols-[repeat(auto-fill,_minmax(280px,_1fr))] gap-[8px_24px] rounded-sm bg-[var(--canvas)] p-[14px_16px] [&_div]:flex [&_div]:gap-[10px] [&_div]:text-sm [&_div]:leading-[1.45] [&_div]:text-[var(--muted)] [&_dt]:flex-[none] [&_dt]:w-[38px] [&_dt]:font-bold [&_dt]:tabular-nums [&_strong]:text-[var(--ink)] [&_strong]:font-semibold">
+      <div v-for="item in roomStatusCodes" :key="item.code"><dt class="text-[var(--plum)]">{{ item.code }}</dt><dd><strong>{{ item.label }}.</strong> {{ item.meaning }}</dd></div>
+      <div v-for="item in guestServiceRequests" :key="item.code"><dt class="text-[#b4233c]">{{ item.code }}</dt><dd><strong>{{ item.label }}.</strong> {{ item.meaning }}</dd></div>
+    </dl>
 
-    <div class="mt-4 overflow-hidden rounded-lg bg-white">
-
-      <div class="flex items-center justify-between gap-2 overflow-x-auto whitespace-nowrap  px-4 py-2 scrollbar-none sm:px-5">
-        <div v-if="viewMode === 'table'" class="flex shrink-0 items-center gap-2">
-          <span class="mr-1 text-[9px] font-medium uppercase tracking-widest text-[#99a19f]">Floor</span>
-          <button v-for="floor in floors" :key="floor" class="floor-chip" :class="activeFloor === floor ? 'floor-chip-active' : ''" @click="activeFloor = floor; page = 1">{{ floor }}</button>
-        </div>
-        <div class="flex shrink-0 items-center gap-2">
-          <label class="search-field"><Search :size="15" class="shrink-0 text-[#9ba4a4]" /><input v-model="search" aria-label="Search rooms, status, or guests" placeholder="Search room, status, or guest" @input="page = 1" /><button v-if="search" aria-label="Clear search" class="text-[#9aa3a2] hover:text-[#47565d]" @click="search = ''; page = 1"><X :size="13" /></button></label>
-          <div class="relative"><label class="sr-only" for="room-type-filter">Filter by room type</label>
-            <select id="room-type-filter" v-model="activeRoomType" class="sort-select" @change="page = 1"><option v-for="type in roomTypes" :key="type">{{ type }}</option></select><ChevronDown :size="13" class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[#889398]" />
-          </div>
-          <label class="sr-only" for="room-sort">Sort rooms</label>
-          <div class="relative"><select id="room-sort" v-model="sortBy" class="sort-select"><option>Room number</option><option>Room type</option></select><ChevronDown :size="13" class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[#889398]" /></div>
-        </div>
-        <div class="ml-auto flex shrink-0 items-center gap-2">
-          <span class="mx-1 h-5 w-px shrink-0 bg-[#e6e9e3]" aria-hidden="true" />
-          <div class="flex shrink-0 items-center gap-1 rounded-md border border-[#e6e9e3] bg-white p-0.5" role="group" aria-label="Availability date">
-            <button class="date-mode-button" :class="dateMode === 'today' ? 'date-mode-active' : ''" @click="dateMode = 'today'; page = 1">Today</button>
-            <button class="date-mode-button" :class="dateMode === 'specific' ? 'date-mode-active' : ''" @click="dateMode = 'specific'; page = 1">Specific date</button>
-            <button class="date-mode-button" :class="dateMode === 'range' ? 'date-mode-active' : ''" @click="dateMode = 'range'; page = 1">Date range</button>
-          </div>
-          <label v-if="dateMode === 'specific'" class="date-input-label shrink-0"><span class="sr-only">Specific availability date</span><input v-model="specificDate" type="date" class="date-input" @change="page = 1" /></label>
-          <div v-else-if="dateMode === 'range'" class="flex shrink-0 items-center gap-2"><label class="date-input-label"><span class="sr-only">Range start date</span><input v-model="rangeStart" type="date" class="date-input" @change="page = 1" /></label><span class="text-[10px] text-[#9aa3a2]">to</span><label class="date-input-label"><span class="sr-only">Range end date</span><input v-model="rangeEnd" type="date" class="date-input" @change="page = 1" /></label></div>
-        </div>
-      </div>
-
-      <div class="room-status-filter flex flex-wrap items-center  gap-x-4 gap-y-2  px-4 py-2 sm:px-5" role="group" aria-label="Filter rooms by status">
-        <button class="floor-chip" :class="activeFilter === 'All rooms' ? 'floor-chip-active' : ''" :aria-pressed="activeFilter === 'All rooms'" @click="setFilter('All rooms')">All rooms <span class="ml-1 text-[#9aa3a2]">{{ counts.total }}</span></button>
-        <div class="flex gap-2">
-            <button v-for="status in roomStatuses" :key="status" class="flex items-center gap-1.5 underline rounded px-1.5 text-[11px] text-[#768287] hover:bg-[#f8f8f6]" :class="activeFilter === status ? 'font-semibold text-[#65428e]' : ''" :aria-pressed="activeFilter === status" @click="setFilter(activeFilter === status ? 'All rooms' : status)"><i class="size-2 rounded-full" :class="statusDotClass(status)" />{{ status }} <span class="text-[11px] text-[#a0a9a6]">{{ counts[status] }}</span></button>
-        </div>
-      </div>
-
-      <div v-if="viewMode === 'grid'" class="p-4 sm:p-5">
-        <div class=" flex flex-col justify-between gap-4  pb-4 sm:flex-row sm:items-center">
-          <div class="flex flex-wrap items-center gap-1 text-[9px]" role="group" aria-label="Filter rooms by floor">
-            <button v-for="floor in floors" :key="floor" class="floor-tab text-[9px]" :class="activeFloor === floor ? 'floor-tab-active' : ''" :aria-pressed="activeFloor === floor" @click="activeFloor = floor; page = 1">{{ floor }}</button>
-          </div>
-        </div>
-        <div v-if="visibleRooms.length" class="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7">
-          <button v-for="room in visibleRooms" :key="room.number" class="room-card" :class="roomCardClass(roomStatusFor(room))" :aria-label="`Room ${room.number}, ${room.type}, ${roomStatusFor(room)}`" @click="openRoom(room)">
-            <span class="text-[12px] font-semibold leading-none text-[#2e3d43]">{{ room.number }}</span>
-            <span class="mt-1.5 text-center text-[8px] leading-3 text-[#627178]">{{ room.type }}</span>
-            <span class="mt-1 flex items-center gap-1 text-[7px] leading-3" :class="statusTextClass(roomStatusFor(room))"><i class="size-1.5 rounded-full" :class="statusDotClass(roomStatusFor(room))" />{{ roomStatusFor(room) }}</span>
-          </button>
-        </div>
-        <div v-else class="py-12 text-center text-[11px] text-[#96a09f]">No rooms match these filters. Try a different floor, date, or search.</div>
-      </div>
-
-      <div v-else class="overflow-x-auto">
-        <table class="w-full min-w-150 border-collapse text-left">
-          <thead><tr class="bg-[#fafbf9]">
-            <th class="table-head pl-5">Room number</th>
-            <th class="table-head">Room type</th><th class="table-head">Guest / booking</th><th class="table-head">Status</th><th class="table-head pr-4"><span class="sr-only">Actions</span></th>
-          </tr></thead>
-          <tbody>
-            <tr v-for="room in visibleRooms" :key="room.number" class="room-row group" @click="openRoom(room)">
-              <td class="table-cell pl-5"><button class="font-semibold text-[#35434b] hover:text-[#56755f]" @click.stop="openRoom(room)">{{ room.number }}</button><span class="ml-2 text-[10px] text-[#a3aaa8]">F{{ room.floor }}</span></td>
-              <td class="table-cell text-[#5f6d74]">{{ room.type }}</td>
-              <td class="table-cell text-[#5f6d74]">{{ roomStatusFor(room) === 'Occupied' || roomStatusFor(room) === 'Reserved' ? roomGuestFor(room) : '—' }}</td>
-              <td class="table-cell"><span class="status-pill" :class="statusClass(roomStatusFor(room))">{{ roomStatusFor(room) }}</span></td>
-              <td class="table-cell pr-3 text-right" @click.stop><div class="relative"><button class="rounded p-1.5 text-[#87918f] hover:bg-[#f1f3ef] hover:text-[#53616a]" :aria-label="`Actions for room ${room.number}`" @click="roomMenu = roomMenu === room.number ? '' : room.number"><Ellipsis :size="17" /></button><div v-if="roomMenu === room.number" class="absolute right-2 top-8 z-10 w-40 rounded-md border border-[#e5e7e2] bg-white p-1 text-left shadow-lg"><button class="menu-item" @click="openRoom(room)"><BedDouble :size="14" /> View room</button><button class="menu-item" @click="openRoom(room)"><Sparkles :size="14" /> Change room status</button></div></div></td>
-            </tr>
-            <tr v-if="visibleRooms.length === 0"><td colspan="5" class="py-14 text-center"><div class="mx-auto flex size-10 items-center justify-center rounded-full bg-[#f1f3ef] text-[#89968e]"><Search :size="17" /></div><p class="mt-3 text-[13px] font-medium text-[#56646b]">No rooms found</p><p class="mt-1 text-[11px] text-[#96a09f]">Try adjusting your search or filters.</p></td></tr>
-          </tbody>
-        </table>
-      </div>
-
-      <div class="flex flex-col gap-3 border-t border-[#eceee9] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5">
-        <p class="text-[10px] text-[#929c9b]">Showing <span class="font-medium text-[#657279]">{{ displayRange }}</span> of <span class="font-medium text-[#657279]">{{ filteredRooms.length }}</span> rooms</p>
-        <div class="flex items-center gap-1 self-end sm:self-auto"><button class="page-button" aria-label="Previous page" :disabled="page <= 1" @click="page--"><ChevronLeft :size="15" /></button><button v-for="n in pageCount" :key="n" class="page-button" :class="page === n ? 'page-button-active' : ''" @click="page = n">{{ n }}</button><button class="page-button" aria-label="Next page" :disabled="page >= pageCount" @click="page++"><ChevronRight :size="15" /></button></div>
-      </div>
+    <!-- Rack view -->
+    <div v-if="viewMode === 'rack'" class="mt-[24px] flex flex-col gap-[26px]">
+      <section v-for="floor in floorsOnRack" :key="floor.floor" :aria-labelledby="`floor-${floor.floor}`">
+        <h2 :id="`floor-${floor.floor}`" class="flex items-baseline gap-[10px] border-b border-b-[var(--line)] pb-[8px] text-base font-[650] text-[var(--ink)] [&_span]:text-sm [&_span]:font-normal [&_span]:text-[var(--muted)] [&_small]:ml-[auto] [&_small]:text-sm [&_small]:font-medium [&_small]:text-[#1f7a55] [&_small]:tabular-nums">Floor {{ floor.floor }} <span>{{ floor.types }}</span><small>{{ floor.ready }} ready</small></h2>
+        <ul class="mt-[12px] grid grid-cols-[repeat(auto-fill,_minmax(118px,_1fr))] gap-[8px] max-[640px]:grid-cols-[repeat(auto-fill,_minmax(96px,_1fr))]">
+          <li v-for="room in floor.rooms" :key="room.number">
+            <button class="relative flex w-full min-h-[84px] flex-col border rounded-sm bg-white p-[9px_10px] text-left transition-[border-color,background-color] duration-120 ease-[ease] hover:bg-[var(--tone-soft)]" :class="[statusTone[statusByRoom.get(room.number)!], selectedRoom?.number === room.number ? 'border-[var(--plum)] hover:border-[var(--plum)] shadow-[0_0_0_2px_var(--plum)]' : 'border-[var(--line)] hover:border-[var(--tone)]']" :aria-label="`Room ${room.number}, ${room.type}, ${statusByRoom.get(room.number)}`" @click="openRoom(room, $event)">
+              <span class="flex items-baseline justify-between gap-[6px]"><span class="text-xl font-bold tracking-[-0.02em] text-[var(--ink)] tabular-nums leading-[1.1] max-[640px]:text-lg">{{ room.number }}</span><span class="rounded-xs bg-[var(--tone-soft,var(--canvas))] p-[1px_5px] text-xs font-[650] text-[var(--tone,var(--muted))] tabular-nums">{{ roomStatusCode(room.number) }}</span></span>
+              <span class="mt-[4px] overflow-hidden text-ellipsis whitespace-nowrap text-sm text-[var(--muted)]">{{ slotDetail(room) }}</span>
+              <span class="mt-[auto] flex items-center gap-[6px] pt-[4px] text-xs font-semibold text-[var(--tone)]">{{ statusByRoom.get(room.number) }}<b v-if="serviceRequestFor(room.number)" class="rounded-xs bg-[#fbe7ea] p-[0_5px] text-xs font-bold text-[#b4233c]" :title="guestServiceRequests.find((item) => item.code === serviceRequestFor(room.number))?.label">{{ serviceRequestFor(room.number) }}</b></span>
+            </button>
+          </li>
+        </ul>
+      </section>
+      <div v-if="!floorsOnRack.length" class="rounded-sm bg-[var(--canvas)] p-[40px_16px] text-center text-sm text-[var(--muted)] [&_button]:mt-[10px] [&_button]:rounded-sm [&_button]:bg-[var(--plum)] [&_button]:p-[8px_14px] [&_button]:text-sm [&_button]:text-white"><p>No rooms match.</p><button @click="activeFilter = 'All rooms'; activeRoomType = 'All room types'; search = ''">Show all rooms</button></div>
     </div>
 
+    <!-- Floor plan -->
+    <RoomFloorPlan v-else-if="viewMode === 'floor'" :rooms="filteredRooms.map((room) => floorRooms.find((item) => item.number === room.number)!).filter(Boolean)" :status="(number) => statusByRoom.get(number) || ''" :tone="(number) => statusTone[statusByRoom.get(number) || 'Available']" :detail="(number) => slotDetail(rooms.find((room) => room.number === number)!)" @open="openRoomByNumber" />
+
+    <!-- Room diary: two weeks of bookings and blocks per room -->
+    <RoomDiary v-else-if="viewMode === 'diary'" :rooms="filteredRooms.map((room) => floorRooms.find((item) => item.number === room.number)!).filter(Boolean)" :today="today" @open-room="openRoomByNumber" @open-booking="openBookingAtDesk" />
+
+    <RoomAvailabilityGrid v-else-if="viewMode === 'availability'" :today="today" />
+    <RoomTypeSummary v-else-if="viewMode === 'types'" :status="(number) => statusByRoom.get(number) || ''" />
+    <RoomDiscrepancies v-else-if="viewMode === 'discrepancies'" :today="today" @notice="showNotice" />
+
+    <!-- List view -->
+    <div v-else class="mt-[20px] overflow-x-auto border border-[var(--line)] rounded-sm bg-white [&_table]:w-full [&_table]:min-w-[680px] [&_table]:border-collapse [&_table]:text-left [&_table]:text-sm [&_th]:bg-[var(--canvas)] [&_th]:p-[10px_14px] [&_th]:text-sm [&_th]:font-semibold [&_th]:text-[var(--muted)] [&_td]:border-t [&_td]:border-t-[var(--line)] [&_td]:p-[10px_14px] [&_td]:text-[var(--ink)]">
+      <table>
+        <thead><tr><th scope="col">Room</th><th scope="col">Floor</th><th scope="col">Type</th><th scope="col">Status</th><th scope="col">Guest</th><th scope="col">Stay</th></tr></thead>
+        <tbody>
+          <tr v-for="room in listRooms" :key="room.number">
+            <td><button class="font-bold text-[var(--plum)] tabular-nums hover:underline" @click="openRoom(room, $event)">{{ room.number }}</button><span class="rounded-xs bg-[var(--tone-soft,var(--canvas))] p-[1px_5px] text-xs font-[650] text-[var(--tone,var(--muted))] tabular-nums ml-2">{{ roomStatusCode(room.number) }}</span></td>
+            <td>{{ room.floor }}</td>
+            <td>{{ room.type }}</td>
+            <td><span class="inline-flex items-center gap-[7px] text-sm font-semibold text-[var(--tone)] [&_i]:w-[9px] [&_i]:h-[9px] [&_i]:rounded-xs [&_i]:bg-[var(--tone)]" :class="statusTone[statusByRoom.get(room.number)!]"><i aria-hidden="true" />{{ statusByRoom.get(room.number) }}</span></td>
+            <td>{{ statusByRoom.get(room.number) === 'Occupied' || statusByRoom.get(room.number) === 'Reserved' ? roomGuestFor(room) : '—' }}</td>
+            <td>{{ roomStayDatesFor(room) || '—' }}</td>
+          </tr>
+          <tr v-if="!listRooms.length"><td colspan="6" class="rounded-sm bg-[var(--canvas)] p-[40px_16px] text-center text-sm text-[var(--muted)] [&_button]:mt-[10px] [&_button]:rounded-sm [&_button]:bg-[var(--plum)] [&_button]:p-[8px_14px] [&_button]:text-sm [&_button]:text-white"><p>No rooms match.</p></td></tr>
+        </tbody>
+      </table>
+      <footer v-if="pageCount > 1" class="flex items-center justify-between border-t border-t-[var(--line)] p-[10px_14px] text-sm text-[var(--muted)] [&_button]:rounded-xs [&_button]:p-[5px] [&_button:hover:not(:disabled)]:bg-[var(--canvas)] [&_button:disabled]:opacity-[.35]">
+        <span>Rooms {{ (page - 1) * LIST_PAGE_SIZE + 1 }}–{{ Math.min(page * LIST_PAGE_SIZE, filteredRooms.length) }} of {{ filteredRooms.length }}</span>
+        <div><button aria-label="Previous page" :disabled="page <= 1" @click="page--"><ChevronLeft :size="16" /></button><button aria-label="Next page" :disabled="page >= pageCount" @click="page++"><ChevronRight :size="16" /></button></div>
+      </footer>
+    </div>
   </section>
 
-  <div v-if="selectedRoom" class="modal-backdrop" @click.self="selectedRoom = null">
-    <section class="modal-card" role="dialog" aria-modal="true" :aria-labelledby="`room-title-${selectedRoom.number}`">
-      <div class="flex items-start justify-between"><div><p class="eyebrow">Floor {{ selectedRoom.floor }} <span class="px-1 text-[#c3c8c3]">/</span> {{ selectedRoom.type }}</p><h2 :id="`room-title-${selectedRoom.number}`" class="mt-1 font-serif text-[27px] tracking-[-0.03em] text-[#26353d]">Room {{ selectedRoom.number }}</h2></div><button class="rounded-md p-1.5 text-[#87918f] hover:bg-[#f1f3ef]" aria-label="Close dialog" @click="selectedRoom = null"><X :size="17" /></button></div>
-      <div class="mt-5 rounded-md border border-[#e8ebe5] bg-[#fbfcfa] p-4"><div class="flex items-center justify-between"><span class="text-[11px] text-[#7a8787]">Status for selected date</span><span class="status-pill" :class="statusClass(selectedRoom.status)">{{ selectedRoom.status }}</span></div><div class="my-3 border-t border-[#e9ece7]"/><div class="flex justify-between text-[11px]"><span class="text-[#8b9695]">Room type</span><span class="font-medium text-[#54636a]">{{ selectedRoom.type }}</span></div><div class="mt-3 flex justify-between text-[11px]"><span class="text-[#8b9695]">Current guest / booking</span><span class="font-medium text-[#54636a]">{{ roomGuestFor(selectedRoom) }}</span></div><div v-if="roomStayDatesFor(selectedRoom)" class="mt-3 flex justify-between text-[11px]"><span class="text-[#8b9695]">Booking dates</span><span class="font-medium text-[#54636a]">{{ roomStayDatesFor(selectedRoom) }}</span></div></div>
-      <p class="mt-5 text-[10px] font-semibold uppercase tracking-[0.12em] text-[#919b99]">Change room status</p><div class="mt-2 grid grid-cols-2 gap-2"><button v-for="status in roomUpdatableStatuses" :key="status" class="status-option" :class="selectedRoom.status === status ? 'status-option-active' : ''" @click="setRoomStatus(status)"><span class="size-2 shrink-0 rounded-full" :class="statusDotClass(status)" />{{ status }}<Check v-if="selectedRoom.status === status" :size="13" class="ml-auto shrink-0 text-[#4b8060]" /></button></div>
-      <p v-if="roomStatusError" role="alert" class="mt-3 rounded-md bg-[#fbf1f0] px-3 py-2 text-[10px] text-[#9a5555]">{{ roomStatusError }}</p>
-      <div class="mt-5 flex justify-end"><button class="secondary-button" @click="selectedRoom = null">Done</button></div>
-    </section>
-  </div>
+  <!-- Room panel: opens beside the rack so the desk can still see the other rooms. -->
+  <Transition
+    enter-active-class="transition-[background-color] duration-200 ease-[ease] *:transition-[transform,translate] *:duration-220 *:ease-[cubic-bezier(.2,_.7,_.2,_1)] motion-reduce:*:transition-none"
+    leave-active-class="transition-[background-color] duration-200 ease-[ease] *:transition-[transform,translate] *:duration-220 *:ease-[cubic-bezier(.2,_.7,_.2,_1)] motion-reduce:*:transition-none"
+    enter-from-class="bg-transparent! *:translate-x-full"
+    leave-to-class="bg-transparent! *:translate-x-full"
+  >
+    <div v-if="selectedRoom" class="[--plum:#35004b] [--plum-soft:#f1e9f5] [--ink:#22182a] [--muted:#675e70] [--line:#e6e0eb] [--canvas:#f7f5f9] fixed inset-0 z-[50] flex justify-end bg-[rgb(34_24_42_/_28%)] [&_button:focus-visible]:outline-2 [&_button:focus-visible]:outline-[var(--plum)] [&_button:focus-visible]:outline-offset-[2px] [&_select:focus-visible]:outline-2 [&_select:focus-visible]:outline-[var(--plum)] [&_select:focus-visible]:outline-offset-[2px] [&_input:focus-visible]:outline-2 [&_input:focus-visible]:outline-[var(--plum)] [&_input:focus-visible]:outline-offset-[2px]" @click.self="closeRoom">
+      <aside class="flex w-[min(400px,_100%)] h-full flex-col bg-white text-[var(--ink)] shadow-[-12px_0_32px_rgb(34_24_42_/_18%)]" role="dialog" aria-modal="true" :aria-labelledby="`room-title-${selectedRoom.number}`">
+        <header class="flex items-start justify-between gap-[12px] border-b border-b-[var(--line)] bg-[var(--tone-soft)] p-[22px_22px_18px]" :class="statusTone[selectedRoom.status]">
+          <div>
+            <p class="text-sm text-[var(--muted)]">Floor {{ selectedRoom.floor }}, {{ selectedRoom.type }}</p>
+            <h2 :id="`room-title-${selectedRoom.number}`" class="mt-[2px] text-3xl font-bold tracking-[-0.02em] text-[var(--plum)] tabular-nums">Room {{ selectedRoom.number }}</h2>
+            <p class="mt-[6px] flex items-center gap-[8px] text-sm font-semibold text-[var(--tone)] [&_i]:w-[10px] [&_i]:h-[10px] [&_i]:rounded-xs [&_i]:bg-[var(--tone)]"><i aria-hidden="true" />{{ selectedRoom.status }}<span class="rounded-xs bg-[var(--tone-soft,var(--canvas))] p-[1px_5px] text-xs font-[650] text-[var(--tone,var(--muted))] tabular-nums">{{ roomStatusCode(selectedRoom.number) }}</span></p>
+          </div>
+          <button ref="drawerClose" class="rounded-sm p-[6px] text-[var(--muted)] hover:bg-white hover:text-[var(--ink)]" aria-label="Close room panel" @click="closeRoom"><X :size="18" /></button>
+        </header>
+        <div class="flex-1 overflow-y-auto p-[18px_22px_28px]">
+          <p class="text-sm leading-[1.5] text-[var(--muted)]">{{ statusHint[selectedRoom.status] }}</p>
+          <dl class="mt-[16px] grid gap-[10px] [&_div]:flex [&_div]:justify-between [&_div]:gap-[12px] [&_div]:text-sm [&_dt]:text-[var(--muted)] [&_dd]:font-semibold [&_dd]:text-right">
+            <div><dt>Guest</dt><dd>{{ roomGuestFor(selectedRoom) }}</dd></div>
+            <div v-if="roomStayDatesFor(selectedRoom)"><dt>Stay</dt><dd>{{ roomStayDatesFor(selectedRoom) }}</dd></div>
+          </dl>
+
+          <h3 class="mt-[24px] text-sm font-[650] text-[var(--ink)]">Change status</h3>
+          <div class="mt-[10px] grid grid-cols-[repeat(2,_minmax(0,_1fr))] gap-[8px]">
+            <button v-for="status in roomUpdatableStatuses" :key="status" class="flex items-center gap-[8px] border border-[var(--line)] rounded-sm bg-white p-[9px_11px] text-left text-sm text-[var(--ink)] [&_i]:w-[9px] [&_i]:h-[9px] [&_i]:flex-[none] [&_i]:rounded-xs [&_i]:bg-[var(--tone,_var(--plum))] hover:border-[#cbbfd6] aria-pressed:border-[var(--plum)] aria-pressed:bg-[var(--plum-soft)] aria-pressed:font-semibold aria-pressed:text-[var(--plum)]" :class="statusTone[status]" :aria-pressed="selectedRoom.status === status" @click="setRoomStatus(status)"><i aria-hidden="true" />{{ status }}<Check v-if="selectedRoom.status === status" :size="15" class="ml-auto" /></button>
+          </div>
+
+          <template v-if="selectedRoom.status === 'Occupied'">
+            <h3 class="mt-[24px] text-sm font-[650] text-[var(--ink)]">Guest request</h3>
+            <div class="mt-[10px] grid gap-[8px] grid-cols-[1fr]">
+              <button class="flex items-center gap-[8px] border border-[var(--line)] rounded-sm bg-white p-[9px_11px] text-left text-sm text-[var(--ink)] [&_i]:w-[9px] [&_i]:h-[9px] [&_i]:flex-[none] [&_i]:rounded-xs [&_i]:bg-[var(--tone,_var(--plum))] hover:border-[#cbbfd6] aria-pressed:border-[var(--plum)] aria-pressed:bg-[var(--plum-soft)] aria-pressed:font-semibold aria-pressed:text-[var(--plum)]" :aria-pressed="!serviceRequestFor(selectedRoom.number)" @click="setServiceRequest(null)">None</button>
+              <button v-for="item in guestServiceRequests" :key="item.code" class="flex items-center gap-[8px] border border-[var(--line)] rounded-sm bg-white p-[9px_11px] text-left text-sm text-[var(--ink)] [&_i]:w-[9px] [&_i]:h-[9px] [&_i]:flex-[none] [&_i]:rounded-xs [&_i]:bg-[var(--tone,_var(--plum))] hover:border-[#cbbfd6] aria-pressed:border-[var(--plum)] aria-pressed:bg-[var(--plum-soft)] aria-pressed:font-semibold aria-pressed:text-[var(--plum)]" :aria-pressed="serviceRequestFor(selectedRoom.number) === item.code" :title="item.meaning" @click="setServiceRequest(item.code)"><b class="rounded-xs bg-[#fbe7ea] p-[0_5px] text-xs font-bold text-[#b4233c]">{{ item.code }}</b>{{ item.label }}</button>
+            </div>
+          </template>
+
+          <dl v-if="panelRoom?.building || panelRoom?.view" class="mt-[12px] grid gap-[6px] text-sm [&_div]:flex [&_div]:justify-between [&_dt]:text-(--muted) [&_dd]:font-semibold">
+            <div v-if="panelRoom?.building"><dt>Building</dt><dd>{{ panelRoom.building }}</dd></div>
+            <div v-if="panelRoom?.view"><dt>View</dt><dd>{{ panelRoom.view }}</dd></div>
+          </dl>
+
+          <template v-if="assignCandidates.length">
+            <h3 class="mt-[24px] text-sm font-[650] text-(--ink)">Assign an arrival</h3>
+            <p class="mt-[4px] text-xs text-(--muted)">Bookings due {{ dateWindow.from === today ? 'today' : formatDate(dateWindow.from) }} with no room yet, for which this room is free.</p>
+            <ul class="mt-[8px] divide-y divide-(--line) rounded-sm border border-(--line)">
+              <li v-for="reservation in assignCandidates" :key="reservation.id" class="flex items-center justify-between gap-[8px] px-[10px] py-[8px] text-sm">
+                <span class="min-w-0"><b class="block truncate">{{ reservation.guest }}</b><span class="text-xs text-(--muted)">{{ reservation.id }} · {{ reservation.roomType }}<b v-if="reservation.roomType !== selectedRoom.type" class="ml-1 text-[#6a4a9c]">upgrade</b></span></span>
+                <button type="button" class="shrink-0 rounded-sm border border-(--line) px-[10px] py-[5px] text-sm font-semibold text-(--plum) hover:border-(--plum) disabled:opacity-60" :disabled="assignSaving === reservation.id" @click="assignHere(reservation)">Assign</button>
+              </li>
+            </ul>
+            <label v-if="assignCandidates.some((reservation) => reservation.roomType !== selectedRoom?.type)" class="mt-[8px] block text-sm font-semibold text-(--muted)">Reason, for a different room type<select v-model="assignReason" class="mt-[6px] block h-[36px] w-full rounded-sm border border-(--line) bg-white px-[8px] text-sm font-normal text-(--ink)"><option value="">Choose a reason</option><option v-for="reason in UPGRADE_REASONS" :key="reason">{{ reason }}</option></select></label>
+          </template>
+
+          <h3 class="mt-[24px] text-sm font-[650] text-(--ink)">Coming up in this room</h3>
+          <ul v-if="upcomingStays.length" class="mt-[8px] space-y-[6px] text-sm">
+            <li v-for="reservation in upcomingStays" :key="reservation.id" class="flex justify-between gap-[8px]"><button type="button" class="truncate text-left font-semibold text-(--plum) hover:underline" @click="openBookingAtDesk(reservation)">{{ reservation.guest }}</button><span class="shrink-0 text-(--muted) tabular-nums">{{ formatDate(reservation.checkIn) }} – {{ formatDate(reservation.checkOut) }}</span></li>
+          </ul>
+          <p v-else class="mt-[6px] text-sm text-(--muted)">No bookings assigned to this room.</p>
+
+          <h3 class="mt-[24px] text-sm font-[650] text-(--ink)">Blocks</h3>
+          <ul v-if="panelBlocks.length" class="mt-[8px] space-y-[6px]">
+            <li v-for="block in panelBlocks" :key="block.id" class="flex items-start justify-between gap-[8px] rounded-sm bg-(--canvas) px-[10px] py-[8px] text-sm">
+              <span><b>{{ block.kind }}</b> · {{ formatDate(block.startsOn) }} to {{ formatDate(shiftDate(block.endsOn, -1)) }}<span class="block text-xs text-(--muted)">{{ block.reason }}</span></span>
+              <button v-if="can('update-room-status')" type="button" class="shrink-0 text-sm font-semibold text-(--plum) hover:underline" @click="releaseBlock(block.id)">Release</button>
+            </li>
+          </ul>
+          <p v-else class="mt-[6px] text-sm text-(--muted)">No blocks on this room.</p>
+          <template v-if="can('update-room-status')">
+            <button v-if="!showBlockForm" type="button" class="mt-[8px] text-sm font-semibold text-(--plum) hover:underline" @click="showBlockForm = true; roomStatusError = ''">Block this room</button>
+            <form v-else class="mt-[8px] grid grid-cols-2 gap-[8px] rounded-sm border border-(--line) p-[10px] text-sm" @submit.prevent="saveBlock">
+              <label class="col-span-2 block font-semibold text-(--muted)">Kind<select v-model="blockDraft.kind" class="mt-[4px] block h-[36px] w-full rounded-sm border border-(--line) bg-white px-[8px] font-normal text-(--ink)"><option>Out of order</option><option>Out of service</option><option>House use</option></select></label>
+              <label class="block font-semibold text-(--muted)">First night<input v-model="blockDraft.startsOn" type="date" class="mt-[4px] block h-[36px] w-full rounded-sm border border-(--line) px-[6px] font-normal text-(--ink)" /></label>
+              <label class="block font-semibold text-(--muted)">Last night<input v-model="blockDraft.lastNight" type="date" :min="blockDraft.startsOn" class="mt-[4px] block h-[36px] w-full rounded-sm border border-(--line) px-[6px] font-normal text-(--ink)" /></label>
+              <label class="col-span-2 block font-semibold text-(--muted)">Reason<input v-model="blockDraft.reason" maxlength="200" class="mt-[4px] block h-[36px] w-full rounded-sm border border-(--line) px-[8px] font-normal text-(--ink)" placeholder="e.g. Aircon repair, staff use" /></label>
+              <p class="col-span-2 text-xs text-(--muted)">Out of order: broken, not sellable. Out of service: sellable soon, minor work. House use: kept for staff or the hotel.</p>
+              <div class="col-span-2 flex justify-end gap-[6px]"><button type="button" class="rounded-sm px-[10px] py-[6px] hover:bg-(--canvas)" @click="showBlockForm = false">Cancel</button><button type="submit" class="rounded-sm bg-(--plum) px-[12px] py-[6px] font-semibold text-white disabled:opacity-60" :disabled="blockSaving">Block room</button></div>
+            </form>
+          </template>
+
+          <h3 class="mt-[24px] text-sm font-[650] text-(--ink)">Room notes</h3>
+          <textarea v-model="notesDraft" rows="2" maxlength="1000" :readonly="!can('update-room-status')" class="mt-[8px] block w-full rounded-sm border border-(--line) px-[10px] py-[8px] text-sm" placeholder="e.g. Connecting door to 105, noisy aircon reported" />
+          <button v-if="can('update-room-status') && notesDraft !== (panelRoom?.notes || '')" type="button" class="mt-[6px] rounded-sm bg-(--plum) px-[12px] py-[6px] text-sm font-semibold text-white" @click="saveNotes">Save notes</button>
+
+          <p v-if="roomStatusError" role="alert" class="mt-[16px] rounded-sm bg-[#fbe7ea] p-[10px_12px] text-sm text-[#8f1d31]">{{ roomStatusError }}</p>
+        </div>
+      </aside>
+    </div>
+  </Transition>
 </template>

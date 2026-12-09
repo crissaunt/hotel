@@ -1,8 +1,14 @@
+import type { ApiReservationChange, GuestType, TransportMode } from '@/api/types'
 import { ref } from 'vue'
+import { addHotelDays, hotelDateKey } from '@/utils/time'
+import type { MealPlanCode } from '@/api/types'
 
-export type ReservationStatus = 'Pending' | 'Confirmed' | 'In house' | 'Checked out' | 'Clash' | 'Cancelled' | 'No show'
+export type ReservationStatus = 'Pending' | 'Waitlisted' | 'Refused' | 'Confirmed' | 'In house' | 'Checked out' | 'Clash' | 'Cancelled' | 'No show'
 export type FolioCharge = {
   id?: string
+  /** Database id of the folio line, used for void and move calls. */
+  apiId?: number
+  type?: 'room' | 'charge' | 'fee' | 'discount'
   description: string
   date: string
   amount: number
@@ -16,12 +22,40 @@ export type FolioCharge = {
   movedToReservationId?: string
   movedFromReservationId?: string
   originalAmount?: number
+  /** Explicit billing window. When absent, the reservation's routing rules decide. */
+  window?: 'A' | 'B'
 }
-export type FolioPayment = { method: string; amount: number; receivedAt: string; corporateBatchId?: string }
-export type CashBasisDepositEntry = { amount: number; method: string; receivedAt: string; reference?: string }
+export type FolioPayment = {
+  method: string
+  amount: number
+  receivedAt: string
+  corporateBatchId?: string
+  /** Billing window this payment settles. Absent = window A (guest). */
+  window?: 'A' | 'B'
+  /** Till session that took the money, when it was taken at a front desk till. */
+  tillId?: string
+  cashier?: string
+  receiptNumber?: string
+}
+/** One billing window's totals exactly as the server calculated them. */
+export type ServerFolio = { id: number; payer: string; subtotal: number; tax: number; total: number; paid: number; balance: number; credit: number }
+export type CashBasisDepositEntry = { amount: number; method: string; receivedAt: string; reference?: string; tillId?: string; cashier?: string }
+export type RoutingRules = Partial<Record<'Room' | 'Food & beverage' | 'Laundry' | 'Parking' | 'Other', 'A' | 'B'>>
 export type ReservationPaymentStatus = 'Unpaid' | 'Partially paid' | 'Paid'
+/** One line of the card's Changes / amendments section. */
+/** A message left at the desk for an in-house guest. */
+export type GuestMessage = { id: number; from: string; contact?: string; message: string; takenBy?: string; takenAt: string; deliveredAt?: string }
+export type ReservationAmendment = { type: ApiReservationChange['type']; detail: string; notedBy?: string; notedAt: string }
+
 export type Reservation = {
+  /** Confirmation number, shown to staff (e.g. RES-0915). */
   id: string
+  /** Database id, used in API calls. */
+  apiId?: number
+  roomId?: number
+  roomTypeId?: number
+  /** Server-side folio windows; present once the guest has checked in. */
+  serverFolios?: Partial<Record<'A' | 'B', ServerFolio>>
   groupId?: string
   billingPerson: string
   billingType: 'Guest' | 'Company' | 'Third party'
@@ -33,13 +67,18 @@ export type Reservation = {
   arrivalTime: string
   checkOut: string
   guest: string
+  /** Client key of the lead guest record (GU-<id>), when the booking is linked to one. */
+  guestId?: string
+  guestTitle?: string
   firstName?: string
+  guestMiddleName?: string
   lastName?: string
   guestEmail?: string
   guestPhone?: string
   guestLandline?: string
   nationality?: string
   companyName?: string
+  companyId?: number
   companyAddress?: string
   homeAddress?: string
   isForeignGuest?: boolean
@@ -78,7 +117,10 @@ export type Reservation = {
   charges?: FolioCharge[]
   roomCharges?: FolioCharge[]
   discount?: { amount: number; reason: string }
-  wakeUpCalls?: { date: string; time: string; note: string; status: 'Scheduled' | 'Completed' | 'Cancelled' }[]
+  wakeUpCalls?: { id?: number; date: string; time: string; note: string; status: 'Scheduled' | 'Completed' | 'Cancelled' }[]
+  /** Agreed late check-out time on the departure day, HH:MM. */
+  lateCheckoutTime?: string
+  guestMessages?: GuestMessage[]
   balanceOnAccount?: boolean
   checkedOutAt?: string
   finalBill?: { subtotal: number; vatRate: number; vat: number; total: number }
@@ -90,6 +132,7 @@ export type Reservation = {
   numberOfRooms?: number
   roomNumbers?: string[]
   assignmentMethod?: 'Automatic' | 'Manual'
+  recommendedAssignment?: string
   preferredFloor?: string
   preferredBuilding?: string
   nearbyRooms?: boolean
@@ -103,7 +146,7 @@ export type Reservation = {
   discountValue?: number
   taxAmount?: number
   totalAmount?: number
-  paymentOption?: 'Pay now' | 'Pay at hotel'
+  paymentOption?: string
   paymentStatus?: ReservationPaymentStatus
   depositRequired?: number
   depositPaid?: number
@@ -111,8 +154,17 @@ export type Reservation = {
   transactionReference?: string
   bookingDate?: string
   confirmationNumber?: string
+  /** Rate plan sold, its board basis (RO, BB, HB, FB, AI) and the meals the room price includes. */
+  ratePlanName?: string
+  paymentTerms?: string
+  estimatedTotal?: number
+  mealPlan?: MealPlanCode
+  mealPlanLabel?: string
+  includedMeals?: string[]
   bookingSource?: string
   internalNotes?: string
+  /** Guest requests (cot, late arrival, twin beds), shown to the Desk and printed on guest documents. */
+  specialRequests?: string
   groupBookingReference?: string
   commissionAmount?: number
   extras?: { name: string; quantity: number; amount: number; pricing: string }[]
@@ -122,9 +174,45 @@ export type Reservation = {
   taxExempt?: boolean
   taxExemptionRef?: string
   roomTransferHistory?: { fromRoom: string; toRoom: string; date: string; reason: string }[]
+  /** Which billing window each charge category goes to (A = guest, B = company / third party). */
+  routing?: RoutingRules
+  /** Price for individual nights; nights not listed use `rate`. */
+  nightlyRates?: { date: string; amount: number }[]
+  /** Balance transferred to the company's city ledger (accounts receivable) at checkout. */
+  cityLedgerTransfer?: { amount: number; transferredAt: string; dueDate: string; statementSentAt?: string }
+  /** Fee posted under the cancellation / no-show policy. */
+  policyFee?: { kind: 'No-show' | 'Late cancellation'; amount: number; postedAt: string }
+  cancelledAt?: string
+  /** Why the booking was cancelled, as the desk recorded it. */
+  cancellationReason?: string
+  /** Fields of the individual reservation card (Fig. 2.1). */
+  guestAddress?: string
+  guestType?: GuestType
+  bookerName?: string
+  bookerPhone?: string
+  flightNumber?: string
+  flightOrigin?: string
+  transportMode?: TransportMode
+  /** The room type the guest asked for, when they were upgraded. */
+  upgradeFrom?: string
+  upgradeCharged?: boolean
+  /** Shared group name for bookings made together (e.g. ACME-DEC). */
+  groupReference?: string
+  transportDetails?: string
+  guaranteedBy?: 'Company' | 'Individual'
+  guaranteeAccountNumber?: string
+  /** The discount agreed when booking (already included in the rate), as opposed to a folio discount. */
+  bookingDiscount?: { type?: 'Fixed' | 'Percentage'; value?: number; amount: number; reason?: string }
+  enteredBy?: string
+  approvedBy?: string
+  /** When the booking was accepted (confirmed); printed as the acceptance date on the card. */
+  approvedAt?: string
+  amendments?: ReservationAmendment[]
+  /** Pre-arrival preparation done the day before. */
+  preArrival?: { roomBlocked?: boolean; registrationPrepared?: boolean; notes?: string }
 }
 
-// Rooms checked out by the front desk are held in Dirty until housekeeping updates them.
+// Room numbers by housekeeping condition, refreshed from the API (rooms with status Dirty, Cleaning, Inspection).
 export const housekeepingRooms = ref<string[]>([])
 export const housekeepingCleaningRooms = ref<string[]>([])
 export const housekeepingReadyRooms = ref<string[]>([])
@@ -134,19 +222,11 @@ export function dateKey(date: Date) {
 }
 
 export function dayOffset(offset: number) {
-  const date = new Date()
-  date.setDate(date.getDate() + offset)
-  return dateKey(date)
+  return addHotelDays(hotelDateKey(), offset)
 }
 
-export const reservations = ref<Reservation[]>([
-  { id: 'RES-0920', billingPerson: 'Difa Amenyo', billingType: 'Guest', status: 'No show', purpose: 'Leisure', room: '105', checkIn: dayOffset(-8), arrivalTime: '15:00', checkOut: dayOffset(-7), guest: 'Difa Amenyo', rate: 242, otherCharges: 0, amountPaid: 0 },
-  { id: 'RES-0915', billingPerson: 'Mariama Seidu', billingType: 'Guest', status: 'Confirmed', purpose: 'Leisure', room: '104', checkIn: dayOffset(0), arrivalTime: '14:00', checkOut: dayOffset(1), guest: 'Mariama Seidu', rate: 242, otherCharges: 0, amountPaid: 0 },
-  { id: 'RES-0916', billingPerson: 'Selorm Dzokoto', billingType: 'Guest', status: 'Confirmed', purpose: 'Business', room: '203', checkIn: dayOffset(0), arrivalTime: '16:30', checkOut: dayOffset(3), guest: 'Selorm Dzokoto', rate: 423.5, otherCharges: 0, amountPaid: 0 },
-  { id: 'RES-0917', billingPerson: 'Zakaria Yakubu', billingType: 'Guest', status: 'In house', purpose: 'Leisure', room: '101', checkIn: dayOffset(-1), arrivalTime: '13:15', checkOut: dayOffset(2), guest: 'Zakaria Yakubu', rate: 242, otherCharges: 0, amountPaid: 242 },
-  { id: 'RES-0919', billingPerson: 'Nii Armah Tagoe', billingType: 'Guest', status: 'Cancelled', purpose: 'Business', room: 'Unassigned', checkIn: dayOffset(1), arrivalTime: '15:00', checkOut: dayOffset(3), guest: 'Nii Armah Tagoe', rate: 423.5, otherCharges: 0, amountPaid: 0 },
-  { id: 'RES-0918', billingPerson: 'Tano Ridge Mining Co.', billingType: 'Company', status: 'Confirmed', purpose: 'Business', room: '301', checkIn: dayOffset(2), arrivalTime: '15:00', checkOut: dayOffset(5), guest: 'Ayishetu Mohammed', rate: 726, otherCharges: 0, amountPaid: 0 },
-])
+/** Every reservation, loaded from the API by loadFrontOffice(). Never edit these objects directly: call the API, then reload. */
+export const reservations = ref<Reservation[]>([])
 
 export type VipPreparation = {
   id: string
@@ -183,31 +263,21 @@ export function hasSponsorSigningAuthorization(reservation: Reservation) {
   return Boolean(cardGuaranteed || sponsorAuthorized || companyAuthorized)
 }
 
+/** Quick check before posting a charge. The server makes the final decision and explains any refusal. */
 export function canSignOutletCharge(reservation: Reservation, amount: number) {
   return hasSponsorSigningAuthorization(reservation)
     || (isCashBasisReservation(reservation) && (reservation.cashBasisDepositBalance || 0) + 0.001 >= amount)
 }
 
-export function outletChargeTotal(reservation: Reservation, amount: number) {
-  const taxRate = reservation.taxExempt ? 0 : 0.21
-  return Math.round(amount * (1 + taxRate) * 100) / 100
+/** VAT rate shown in the screens. It is replaced by the property's rate from the API on load; the server's totals are authoritative. */
+export let VAT_RATE = 0.12
+export function setVatRate(rate: number) {
+  VAT_RATE = rate
 }
 
-export function applyCashBasisDepositToCharge(reservation: Reservation, amount: number) {
-  if (hasSponsorSigningAuthorization(reservation)) return true
-  const available = reservation.cashBasisDepositBalance || 0
-  if (!isCashBasisReservation(reservation) || available + 0.001 < amount) {
-    reservation.cashBasisDepositAlert = `Additional signing deposit of ₱${Math.max(0, amount - available).toFixed(2)} required for pending outlet charge.`
-    return false
-  }
-  reservation.cashBasisDepositBalance = Math.round((available - amount) * 100) / 100
-  reservation.cashBasisDepositAlert = reservation.cashBasisDepositBalance <= 0.009
-    ? 'Signing deposit is exhausted. Collect an additional deposit before the next outlet charge.'
-    : undefined
-  reservation.amountPaid = Math.round(((reservation.amountPaid ?? (reservation.payments || []).reduce((sum, payment) => sum + payment.amount, 0)) + amount) * 100) / 100
-  reservation.payments ||= []
-  reservation.payments.push({ method: 'Cash basis deposit applied', amount, receivedAt: new Date().toISOString() })
-  return true
+export function outletChargeTotal(reservation: Reservation, amount: number) {
+  const taxRate = reservation.taxExempt ? 0 : VAT_RATE
+  return Math.round(amount * (1 + taxRate) * 100) / 100
 }
 
 export function syncVipPreparation(reservation: Reservation) {

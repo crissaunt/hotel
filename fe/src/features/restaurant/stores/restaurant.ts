@@ -1,4 +1,5 @@
 import { ref } from 'vue'
+import { hotelDateKey } from '@/utils/time'
 
 export type MenuCategory = 'Food' | 'Beverage' | 'Dessert' | 'Snack'
 export type KitchenStation = 'Kitchen' | 'Bar'
@@ -62,8 +63,7 @@ export const restaurantTables = ref([
 
 function sampleOrder(id: string, tableId: string, venue: 'Restaurant' | 'Bar', time: string, waiter: string, items: Array<[string, string, MenuCategory, KitchenStation, number, number]>, paymentMethod: string): RestaurantOrder {
   const lines: RestaurantOrderLine[] = items.map(([menuItemId, name, category, station, quantity, unitPrice], index) => ({ id: `${id}-${index + 1}`, menuItemId, name, category, station, quantity, unitPrice, status: 'Served' }))
-  const now = new Date()
-  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+  const today = hotelDateKey()
   return { id, tableId, venue, orderType: 'Dine-in', source: 'Walk-in', guestName: 'Walk-in guest', waiter, lines, subtotal: lines.reduce((sum, line) => sum + line.quantity * line.unitPrice, 0), placedAt: `${today}T${time}:00+08:00`, status: 'Paid', paymentMethod, isDemo: true }
 }
 

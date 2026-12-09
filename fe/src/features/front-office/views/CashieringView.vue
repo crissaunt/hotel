@@ -1,13 +1,25 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { CalendarDays, Check, CircleAlert, Clock3, FileText, Plus, Printer, Search, X } from '@lucide/vue'
+import { peso } from '@/utils/money'
+import { computed, onMounted, ref, watch } from 'vue'
+import { CalendarDays, Check, CircleAlert, Clock3, FileText, ListChecks, Plus, Printer, Search, UserRound, X } from '@lucide/vue'
 import { reservations } from '@/features/front-office/stores/reservations'
-import { pettyExpenses, tillSessions, todayKey, type PettyExpense, type TillSession } from '@/features/front-office/stores/cashier'
+import { currentCashier, openTillFor, pettyExpenses, tillSessions, type CashierShift, type PettyExpense, type TillSession } from '@/features/front-office/stores/cashier'
+import { api } from '@/api/frontOffice'
+import { cashboxes, cashboxHeldBy, emptyCounts, countTotal, type DenominationCounts } from '@/features/front-office/stores/cashbox'
+import CashboxPanel from './CashboxPanel.vue'
+import FolioDesk from '@/features/front-office/components/FolioDesk.vue'
+import DenominationCount from './DenominationCount.vue'
+import { saveAndReload } from '@/features/front-office/stores/frontOfficeData'
+import { businessDate } from '@/features/front-office/stores/nightAudit'
+import { formatHotelDate, formatHotelTime, hotelHour } from '@/utils/time'
 
-type CashierTab = 'Till' | 'Petty expense'
-const tabs: CashierTab[] = ['Till', 'Petty expense']
-const cashierName = 'Jordan Lee'
-const today = todayKey()
+type CashierTab = 'Till' | 'Folios' | 'Cashbox' | 'Petty expense'
+type Movement = { at: string; kind: string; detail: string; method: string; amount: number; cash: number }
+const tabs: CashierTab[] = ['Till', 'Folios', 'Cashbox', 'Petty expense']
+const tillNames = ['Front desk 1', 'Front desk 2', 'Front desk 3']
+const shifts: CashierShift[] = ['Morning', 'Afternoon', 'Night']
+// "Today" for cashiering is the hotel business date, not the calendar date.
+const today = businessDate.value
 const activeTab = ref<CashierTab>('Till')
 const search = ref('')
 const dateFilter = ref<'All dates' | 'Today' | 'Specific date'>('All dates')
@@ -27,28 +39,89 @@ const voidReason = ref('')
 const voidError = ref('')
 const showOpenTill = ref(false)
 const tillBusinessDate = ref(today)
-const tillName = ref('Cash')
+const tillName = ref(tillNames[0]!)
+const tillShift = ref<CashierShift>('Morning')
 const tillOpeningAmount = ref('')
 const tillOpeningNotes = ref('')
 const tillError = ref('')
 const closingTill = ref<TillSession | null>(null)
 const tillClosingAmount = ref('')
+const tillVarianceNote = ref('')
 const closeTillError = ref('')
+const closeResult = ref<TillSession | null>(null)
+const detailTill = ref<TillSession | null>(null)
 const notice = ref('')
+const autoOpeningTill = ref(false)
 
-const datePayments = computed(() => reservations.value.flatMap((reservation) => (reservation.payments || []).filter((payment) => payment.receivedAt.slice(0, 10) === today)))
-const paymentTotals = computed(() => ({
-  cash: datePayments.value.filter((payment) => payment.method.toLowerCase() === 'cash').reduce((sum, payment) => sum + payment.amount, 0),
-  mobile: datePayments.value.filter((payment) => payment.method.toLowerCase().includes('mobile') || payment.method.toLowerCase().includes('momo')).reduce((sum, payment) => sum + payment.amount, 0),
-  card: datePayments.value.filter((payment) => payment.method.toLowerCase().includes('card')).reduce((sum, payment) => sum + payment.amount, 0),
-  other: datePayments.value.filter((payment) => !['cash', 'card'].includes(payment.method.toLowerCase()) && !payment.method.toLowerCase().includes('mobile') && !payment.method.toLowerCase().includes('momo')).reduce((sum, payment) => sum + payment.amount, 0),
-  received: datePayments.value.reduce((sum, payment) => sum + payment.amount, 0),
-}))
+const myTill = computed(() => openTillFor(currentCashier.value))
+const cashboxCount = computed(() => cashboxes.value.length)
+const myCashbox = computed(() => cashboxHeldBy(currentCashier.value))
+// Closing count by denomination (optional): fills the counted total.
+const countByDenomination = ref(false)
+const closingCounts = ref<DenominationCounts>(emptyCounts())
+watch([closingCounts, countByDenomination], () => {
+  if (countByDenomination.value) tillClosingAmount.value = String(countTotal(closingCounts.value))
+}, { deep: true })
+
+onMounted(async () => {
+  if (myTill.value) return
+  autoOpeningTill.value = true
+  const error = await saveAndReload(() => api.ensureTillOpen())
+  autoOpeningTill.value = false
+  if (error) flash(error)
+  else flash('Your cashier till opened automatically for this shift.')
+})
+
+/** Every cash and non-cash movement taken through one till, newest first. This is the shift report. */
+function tillMovements(till: TillSession): Movement[] {
+  const rows: Movement[] = []
+  for (const reservation of reservations.value) {
+    for (const payment of reservation.payments || []) {
+      if (payment.tillId !== till.id) continue
+      rows.push({ at: payment.receivedAt, kind: 'Folio payment', detail: `${reservation.guest} · ${reservation.id}${payment.window === 'B' ? ' · window B' : ''}`, method: payment.method, amount: payment.amount, cash: payment.method.toLowerCase() === 'cash' ? payment.amount : 0 })
+    }
+    for (const deposit of reservation.cashBasisDepositReceipts || []) {
+      if (deposit.tillId !== till.id) continue
+      rows.push({ at: deposit.receivedAt, kind: 'Signing deposit', detail: `${reservation.guest} · ${reservation.id}`, method: deposit.method, amount: deposit.amount, cash: deposit.method.toLowerCase() === 'cash' ? deposit.amount : 0 })
+    }
+    for (const refund of reservation.cashBasisDepositRefunds || []) {
+      if (refund.tillId !== till.id) continue
+      rows.push({ at: refund.receivedAt, kind: 'Deposit refund', detail: `${reservation.guest} · ${reservation.id}`, method: refund.method, amount: -refund.amount, cash: refund.method.toLowerCase() === 'cash' ? -refund.amount : 0 })
+    }
+  }
+  for (const expense of pettyExpenses.value) {
+    if (expense.tillId !== till.id || expense.status !== 'Recorded') continue
+    rows.push({ at: expense.recordedAt, kind: 'Petty expense', detail: `${expense.category} · ${expense.payee}`, method: expense.method, amount: -expense.amount, cash: expense.method === 'Cash' ? -expense.amount : 0 })
+  }
+  return rows.sort((a, b) => b.at.localeCompare(a.at))
+}
+function expectedTillCash(till: TillSession) {
+  return Math.round((till.openingAmount + tillMovements(till).reduce((sum, row) => sum + row.cash, 0)) * 100) / 100
+}
+function tillTakings(till: TillSession) {
+  return tillMovements(till).filter((row) => row.amount > 0).reduce((sum, row) => sum + row.amount, 0)
+}
+
+const todaysTills = computed(() => tillSessions.value.filter((till) => till.businessDate === today))
+const todaysMovements = computed(() => todaysTills.value.flatMap((till) => tillMovements(till)))
+const paymentTotals = computed(() => {
+  const incoming = todaysMovements.value.filter((row) => row.amount > 0)
+  const byMethod = (test: (method: string) => boolean) => incoming.filter((row) => test(row.method.toLowerCase())).reduce((sum, row) => sum + row.amount, 0)
+  return {
+    cash: byMethod((method) => method === 'cash'),
+    mobile: byMethod((method) => method.includes('mobile')),
+    card: byMethod((method) => method.includes('card')),
+    other: byMethod((method) => method !== 'cash' && !method.includes('mobile') && !method.includes('card')),
+    received: incoming.reduce((sum, row) => sum + row.amount, 0),
+  }
+})
+const unassignedCashToday = computed(() => reservations.value.flatMap((reservation) => reservation.payments || [])
+  .filter((payment) => payment.receivedAt.slice(0, 10) === today && payment.method.toLowerCase() === 'cash' && !payment.tillId)
+  .reduce((sum, payment) => sum + payment.amount, 0))
 const pettyExpensesToday = computed(() => pettyExpenses.value.filter((expense) => expense.date === today && expense.status === 'Recorded'))
 const pettyTotalToday = computed(() => pettyExpensesToday.value.reduce((sum, expense) => sum + expense.amount, 0))
-const cashPettyTotalToday = computed(() => pettyExpensesToday.value.filter((expense) => expense.method === 'Cash').reduce((sum, expense) => sum + expense.amount, 0))
-const openingCashToday = computed(() => tillSessions.value.filter((till) => till.businessDate === today).reduce((sum, till) => sum + till.openingAmount, 0))
-const expectedCashToday = computed(() => openingCashToday.value + paymentTotals.value.cash - cashPettyTotalToday.value)
+const expectedCashToday = computed(() => todaysTills.value.filter((till) => till.status === 'Open').reduce((sum, till) => sum + expectedTillCash(till), 0))
+const varianceToday = computed(() => todaysTills.value.filter((till) => till.status === 'Closed').reduce((sum, till) => sum + (till.variance || 0), 0))
 const openTills = computed(() => tillSessions.value.filter((till) => till.status === 'Open'))
 const filteredExpenses = computed(() => {
   const query = search.value.trim().toLowerCase()
@@ -58,12 +131,20 @@ const filteredExpenses = computed(() => {
     return matchesQuery && matchesDate
   }).sort((a, b) => b.recordedAt.localeCompare(a.recordedAt))
 })
+const filteredTills = computed(() => tillSessions.value.filter((item) => (search.value === '' || [item.name, item.openedBy, item.businessDate, item.shift || ''].some((value) => value.toLowerCase().includes(search.value.trim().toLowerCase()))) && (dateFilter.value === 'All dates' || item.businessDate === today)))
 
 function money(value: number) {
-  return `₱${value.toFixed(2)}`
+  return `${value < 0 ? '−' : ''}${peso(Math.abs(value))}`
 }
 function formatDate(value: string) {
-  return new Date(`${value}T12:00:00`).toLocaleDateString('en-SG', { day: '2-digit', month: 'short', year: 'numeric' })
+  return formatHotelDate(value, { day: '2-digit', month: 'short', year: 'numeric' })
+}
+function formatTime(value: string) {
+  return formatHotelTime(value, { hour: 'numeric', minute: '2-digit' })
+}
+function flash(message: string) {
+  notice.value = message
+  window.setTimeout(() => { if (notice.value === message) notice.value = '' }, 5000)
 }
 function resetExpenseForm() {
   expenseDate.value = today
@@ -76,95 +157,105 @@ function resetExpenseForm() {
   expenseNotes.value = ''
   expenseError.value = ''
 }
-function recordExpense() {
+async function recordExpense() {
   expenseError.value = ''
   const amount = Math.round(Number(expenseAmount.value) * 100) / 100
-  if (!expenseDate.value || expenseDate.value > today || !expenseCategory.value || !expenseDescription.value.trim() || !expensePayee.value.trim() || !Number.isFinite(amount) || amount <= 0) {
-    expenseError.value = 'Enter an expense date, category, description, payee, and amount greater than zero.'
+  if (!expenseCategory.value || !expenseDescription.value.trim() || !expensePayee.value.trim() || !Number.isFinite(amount) || amount <= 0) {
+    expenseError.value = 'Enter a category, description, payee, and amount greater than zero.'
     return
   }
-  const expense: PettyExpense = {
-    id: `PEX-${today.replaceAll('-', '')}-${Date.now().toString(36).toUpperCase()}`,
-    date: expenseDate.value,
+  // The server records it against the business date and, for cash, against your open till.
+  const error = await saveAndReload(() => api.recordPettyExpense({
     category: expenseCategory.value,
     description: expenseDescription.value.trim(),
     payee: expensePayee.value.trim(),
     method: expenseMethod.value,
     amount,
-    reference: expenseReference.value.trim() || undefined,
-    notes: expenseNotes.value.trim() || undefined,
-    status: 'Recorded',
-    cashier: cashierName,
-    recordedAt: new Date().toISOString(),
+    reference: expenseReference.value.trim() || null,
+    notes: expenseNotes.value.trim() || null,
+  }))
+  if (error) {
+    expenseError.value = error
+    return
   }
-  pettyExpenses.value.unshift(expense)
-  notice.value = `${money(amount)} petty expense recorded.`
   showExpenseForm.value = false
   resetExpenseForm()
-  window.setTimeout(() => { notice.value = '' }, 4500)
+  flash(`${money(amount)} petty expense recorded${expenseMethod.value === 'Cash' ? ' against your till' : ''}.`)
 }
 function startVoidExpense(expense: PettyExpense) {
   voidExpense.value = expense
   voidReason.value = ''
   voidError.value = ''
 }
-function confirmVoidExpense() {
-  if (!voidExpense.value) return
+async function confirmVoidExpense() {
+  const expense = voidExpense.value
+  if (!expense?.apiId) return
   if (!voidReason.value.trim()) {
     voidError.value = 'Enter a reason to keep the audit record complete.'
     return
   }
-  voidExpense.value.status = 'Voided'
-  voidExpense.value.voidReason = voidReason.value.trim()
-  voidExpense.value.voidedAt = new Date().toISOString()
+  const id = expense.apiId
+  const error = await saveAndReload(() => api.voidPettyExpense(id, voidReason.value.trim()))
+  if (error) {
+    voidError.value = error
+    return
+  }
   voidExpense.value = null
   voidReason.value = ''
 }
 function openTillForm() {
   tillBusinessDate.value = today
-  tillName.value = ['Cash', 'Till 2', 'Till 3'].find((name) => !tillSessions.value.some((till) => till.name === name && till.businessDate === today && till.status === 'Open')) || 'Cash'
-  tillOpeningAmount.value = ''
-  tillOpeningNotes.value = ''
-  tillError.value = ''
+  tillName.value = tillNames.find((name) => !tillSessions.value.some((till) => till.name === name && till.status === 'Open')) || tillNames[0]!
+  const hour = hotelHour()
+  tillShift.value = hour < 14 ? 'Morning' : hour < 22 ? 'Afternoon' : 'Night'
+  tillOpeningAmount.value = String(myCashbox.value?.float ?? 2000)
+  tillOpeningNotes.value = myCashbox.value ? `Float from ${myCashbox.value.name}` : ''
+  tillError.value = myTill.value ? `${currentCashier.value} already has ${myTill.value.name} open. Close it before opening another.` : ''
   showOpenTill.value = true
 }
-function createTill() {
+async function createTill() {
   const openingAmount = Math.round(Number(tillOpeningAmount.value) * 100) / 100
-  if (!tillBusinessDate.value || tillBusinessDate.value > today || !Number.isFinite(openingAmount) || openingAmount < 0) {
-    tillError.value = 'Choose a valid business date and enter an opening cash amount.'
+  if (!Number.isFinite(openingAmount) || openingAmount < 0) {
+    tillError.value = 'Enter the opening cash amount you counted into the drawer.'
     return
   }
-  if (tillSessions.value.some((till) => till.name === tillName.value && till.businessDate === tillBusinessDate.value && till.status === 'Open')) {
-    tillError.value = 'This till is already open for the selected business date.'
+  const error = await saveAndReload(() => api.openTill({ name: tillName.value, shift: tillShift.value, opening_amount: openingAmount, opening_notes: tillOpeningNotes.value.trim() || undefined }))
+  if (error) {
+    tillError.value = error
     return
   }
-  tillSessions.value.unshift({ id: `TILL-${Date.now().toString(36).toUpperCase()}`, businessDate: tillBusinessDate.value, name: tillName.value, openingAmount, openingNotes: tillOpeningNotes.value.trim() || undefined, openedBy: cashierName, openedAt: new Date().toISOString(), status: 'Open' })
   showOpenTill.value = false
-  notice.value = `${tillName.value} opened with ${money(openingAmount)}.`
-  window.setTimeout(() => { notice.value = '' }, 4500)
-}
-function expectedTillCash(till: TillSession) {
-  const receipts = reservations.value.flatMap((reservation) => (reservation.payments || []).filter((payment) => payment.receivedAt.slice(0, 10) === till.businessDate && payment.method.toLowerCase() === 'cash')).reduce((sum, payment) => sum + payment.amount, 0)
-  const expenses = pettyExpenses.value.filter((expense) => expense.date === till.businessDate && expense.method === 'Cash' && expense.status === 'Recorded').reduce((sum, expense) => sum + expense.amount, 0)
-  return till.openingAmount + receipts - expenses
+  flash(`${tillName.value} opened by ${currentCashier.value} with a ${money(openingAmount)} float.`)
 }
 function startCloseTill(till: TillSession) {
   closingTill.value = till
-  tillClosingAmount.value = expectedTillCash(till).toFixed(2)
+  tillClosingAmount.value = ''
+  tillVarianceNote.value = ''
   closeTillError.value = ''
+  countByDenomination.value = false
+  closingCounts.value = emptyCounts()
 }
-function closeTill() {
-  if (!closingTill.value) return
+async function closeTill() {
+  const till = closingTill.value
+  if (!till?.apiId) return
   const closingAmount = Math.round(Number(tillClosingAmount.value) * 100) / 100
-  if (!Number.isFinite(closingAmount) || closingAmount < 0) {
-    closeTillError.value = 'Enter the counted closing cash amount.'
+  if (tillClosingAmount.value === '' || !Number.isFinite(closingAmount) || closingAmount < 0) {
+    closeTillError.value = 'Count the drawer and enter the cash you counted.'
     return
   }
-  closingTill.value.closingAmount = closingAmount
-  closingTill.value.closedAt = new Date().toISOString()
-  closingTill.value.closedBy = cashierName
-  closingTill.value.status = 'Closed'
+  // Blind close: the server compares the count with what it expected and reveals the difference only now.
+  const tillId = till.apiId
+  let closed: TillSession | null = null
+  const error = await saveAndReload(async () => {
+    const result = await api.closeTill(tillId, closingAmount, tillVarianceNote.value.trim() || undefined)
+    closed = { ...till, status: 'Closed', closingAmount, expectedAmount: Number(result.expected_amount), variance: Number(result.variance), varianceNote: result.variance_note || undefined, closedBy: currentCashier.value, closedAt: result.closed_at || undefined }
+  })
+  if (error) {
+    closeTillError.value = error
+    return
+  }
   closingTill.value = null
+  closeResult.value = closed
 }
 function printExpenses() {
   window.print()
@@ -172,33 +263,360 @@ function printExpenses() {
 </script>
 
 <template>
-  <section>
-    <div class="flex flex-col justify-between gap-4 sm:flex-row sm:items-end"><div><h1 class="font-serif text-[32px] font-medium tracking-[-0.035em] text-[#30243e] sm:text-[36px]">Cashiering</h1><p class="mt-2 text-[12px] text-[#748087]">Manage front desk tills and track petty cash expenses.</p></div><div class="flex items-center gap-2 rounded-md border border-[#e7dfed] bg-[#fffdfb] px-3 py-2 text-[10px] text-[#74647f]"><Clock3 :size="14" class="text-[#805ca0]" /> Business date · {{ formatDate(today) }}</div></div>
+  <section class="ledger space-y-6">
+    <header class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+      <div>
+        <h1 class="display text-3xl leading-tight font-semibold text-[var(--plum)]">Cashiering</h1>
+        <p class="mt-1.5 max-w-[60ch] text-sm text-[var(--muted)]">Manage front desk tills and track petty cash expenses.</p>
+      </div>
+      <div class="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
+        <span class="text-[var(--muted)]">Signed in as <strong class="font-semibold text-[var(--ink)]">{{ currentCashier }}</strong></span>
+        <span class="inline-flex items-center gap-2" :class="myTill ? 'text-[#2f6043]' : 'text-[#8a6234]'"><Clock3 :size="14" /> {{ myTill ? `${myTill.name} · ${myTill.shift} shift open` : autoOpeningTill ? 'Opening your shift till…' : 'No till open' }}</span>
+      </div>
+    </header>
 
-    <div v-if="notice" class="mt-4 flex items-center gap-2 rounded-md border border-[#d9e8de] bg-[#f3f8f4] px-3 py-2 text-[10px] text-[#4a7356]"><Check :size="14" />{{ notice }}</div>
+    <p v-if="notice" role="status" class="flex items-center gap-2 border-l-2 border-[#4f8a66] bg-[#f2f8f4] px-4 py-2.5 text-sm text-[#2f6043]"><Check :size="15" />{{ notice }}</p>
 
-    <div class="mt-7 overflow-hidden rounded-lg border border-[#e6e1e8] bg-[#fffdfb]">
-      <div class="flex items-center justify-between gap-3 border-b border-[#ece7ee] px-4 py-3 sm:px-5"><div class="flex gap-1" role="tablist" aria-label="Cashiering views"><button v-for="tab in tabs" :key="tab" class="ledger-tab" :class="activeTab === tab ? 'ledger-tab-active' : ''" role="tab" :aria-selected="activeTab === tab" @click="activeTab = tab">{{ tab }}<span v-if="tab === 'Till'">{{ tillSessions.length }}</span><span v-else>{{ pettyExpenses.length }}</span></button></div><button v-if="activeTab === 'Till'" class="arrival-action-primary" @click="openTillForm"><Plus :size="13" /> Open till</button><div v-else class="flex gap-2"><button class="arrival-action" @click="printExpenses"><Printer :size="13" /> Print</button><button class="arrival-action-primary" @click="showExpenseForm = true; resetExpenseForm()"><Plus :size="13" /> Record petty expense</button></div></div>
+    <div class="panel overflow-hidden">
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--rule)] px-3">
+        <div role="tablist" aria-label="Cashiering views" class="flex gap-1">
+          <button v-for="tab in tabs" :key="tab" role="tab" :aria-selected="activeTab === tab" class="tab" :class="activeTab === tab ? 'tab-on' : ''" @click="activeTab = tab">
+            {{ tab }}<span class="tab-count">{{ tab === 'Till' ? tillSessions.length : tab === 'Folios' ? reservations.filter((item) => item.status === 'In house').length : tab === 'Cashbox' ? cashboxCount : pettyExpenses.length }}</span>
+          </button>
+        </div>
+        <div class="py-2">
+          <button v-if="activeTab === 'Till' && !myTill && !autoOpeningTill" class="btn btn-primary" @click="openTillForm"><Plus :size="14" /> Open till</button>
+          <div v-else-if="activeTab === 'Till' || activeTab === 'Petty expense'" class="flex gap-2">
+            <button class="btn" @click="printExpenses"><Printer :size="14" /> Print</button>
+            <button class="btn btn-primary" @click="showExpenseForm = true; resetExpenseForm()"><Plus :size="14" /> Record petty expense</button>
+          </div>
+        </div>
+      </div>
 
-      <template v-if="activeTab === 'Till'">
-        <div class="flex flex-col gap-3 border-b border-[#ece7ee] px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-5"><label class="ledger-search"><Search :size="14" /><span class="sr-only">Search till records</span><input v-model="search" placeholder="Search cashier or business date" /></label><div class="flex flex-wrap items-center gap-2"><span class="flex items-center gap-1 text-[9px] text-[#8c858f]"><CalendarDays :size="12" /> Date:</span><button v-for="dateOption in (['All dates', 'Today'] as const)" :key="dateOption" class="date-mode-button" :class="dateFilter === dateOption ? 'date-mode-active' : ''" @click="dateFilter = dateOption">{{ dateOption }}</button></div></div>
-        <section class="m-4 rounded-lg border border-[#e8e4e9] bg-[#fffdfb] p-4 sm:m-5 sm:p-5"><h2 class="text-[12px] font-semibold text-[#4d4355]">Cash and payments · {{ formatDate(today) }}</h2><div class="mt-4 grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-3 lg:grid-cols-5"><div class="cash-summary"><span>Holding</span><strong>{{ money(expectedCashToday) }}</strong></div><div class="cash-summary"><span>Received</span><strong>{{ money(paymentTotals.received) }}</strong></div><div class="cash-summary"><span>Forwarded</span><strong>{{ money(0) }}</strong></div><div class="cash-summary"><span>Cash sales</span><strong>{{ money(paymentTotals.cash) }}</strong></div><div class="cash-summary"><span>Petty expenses</span><strong class="text-[#9a6258]">{{ money(pettyTotalToday) }}</strong></div><div class="cash-summary"><span>Mobile money</span><strong>{{ money(paymentTotals.mobile) }}</strong></div><div class="cash-summary"><span>Card</span><strong>{{ money(paymentTotals.card) }}</strong></div><div class="cash-summary"><span>Other</span><strong>{{ money(paymentTotals.other) }}</strong></div><div class="cash-summary"><span>Open tills</span><strong>{{ openTills.length }}</strong></div><div class="cash-summary"><span>Cash difference</span><strong>{{ openTills.length ? '—' : money(0) }}</strong></div></div><p class="mt-4 border-t border-[#eee9ef] pt-3 text-[9px] text-[#938b98]">Cash holding = opening floats + cash receipts − cash petty expenses.</p></section>
-        <div class="overflow-x-auto px-4 pb-4 sm:px-5"><table class="w-full min-w-190 border-collapse text-left"><thead><tr class="bg-[#faf8fb]"><th class="reservation-head pl-3">Business date</th><th class="reservation-head">Till</th><th class="reservation-head">Cashier</th><th class="reservation-head">Status</th><th class="reservation-head text-right">Opening float</th><th class="reservation-head text-right">Expected cash</th><th class="reservation-head text-right">Counted cash</th><th class="reservation-head pr-3 text-right">Action</th></tr></thead><tbody><tr v-for="till in tillSessions.filter((item) => (search === '' || [item.name, item.openedBy, item.businessDate].some((value) => value.toLowerCase().includes(search.trim().toLowerCase()))) && (dateFilter === 'All dates' || item.businessDate === today))" :key="till.id" class="reservation-row"><td class="reservation-cell pl-3 text-[#69767c]">{{ formatDate(till.businessDate) }}</td><td class="reservation-cell font-medium text-[#46565f]">{{ till.name }}</td><td class="reservation-cell text-[#69767c]">{{ till.openedBy }}</td><td class="reservation-cell"><span class="reservation-status" :class="till.status === 'Open' ? 'status-confirmed' : 'status-noshow'">{{ till.status }}</span></td><td class="reservation-cell text-right">{{ money(till.openingAmount) }}</td><td class="reservation-cell text-right">{{ money(expectedTillCash(till)) }}</td><td class="reservation-cell text-right">{{ till.closingAmount === undefined ? '—' : money(till.closingAmount) }}</td><td class="reservation-cell pr-3 text-right"><button v-if="till.status === 'Open'" class="arrival-action" @click="startCloseTill(till)">Close till</button><span v-else class="text-[9px] text-[#948b98]">Closed {{ till.closedBy }}</span></td></tr><tr v-if="tillSessions.length === 0"><td colspan="8" class="py-12 text-center"><p class="text-[11px] font-medium text-[#5c5264]">No till sessions recorded</p><p class="mt-1 text-[9px] text-[#948b98]">Open a till to record the starting cash float.</p></td></tr></tbody></table></div>
+      <CashboxPanel v-if="activeTab === 'Cashbox'" @notice="flash" />
+      <FolioDesk v-else-if="activeTab === 'Folios'" @notice="flash" />
+
+      <template v-else-if="activeTab === 'Till'">
+        <div class="flex flex-col gap-3 border-b border-[var(--rule)] px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+          <label class="relative block w-full sm:w-[300px]">
+            <span class="sr-only">Search till records</span>
+            <Search :size="14" class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[#8a8192]" />
+            <input v-model="search" class="input pl-9" placeholder="Search cashier or business date" />
+          </label>
+          <div class="flex flex-wrap items-center gap-1">
+            <span class="mr-2 text-xs text-[var(--muted)]">Date</span>
+            <button v-for="dateOption in (['All dates', 'Today'] as const)" :key="dateOption" class="chip" :class="dateFilter === dateOption ? 'chip-on' : ''" @click="dateFilter = dateOption">{{ dateOption }}</button>
+          </div>
+        </div>
+
+        <section class="space-y-4 border-b border-[var(--rule)] px-5 py-6">
+          <h2 class="section-title">Takings through tills · {{ formatDate(today) }}</h2>
+          <div class="grid grid-cols-2 gap-x-8 gap-y-5 sm:grid-cols-3 lg:grid-cols-5">
+            <div><p class="stat-label">Cash in open drawers</p><p class="display stat-sm">{{ money(expectedCashToday) }}</p></div>
+            <div><p class="stat-label">Received</p><p class="display stat-sm">{{ money(paymentTotals.received) }}</p></div>
+            <div><p class="stat-label">Cash</p><p class="display stat-sm">{{ money(paymentTotals.cash) }}</p></div>
+            <div><p class="stat-label">Card</p><p class="display stat-sm">{{ money(paymentTotals.card) }}</p></div>
+            <div><p class="stat-label">Mobile money</p><p class="display stat-sm">{{ money(paymentTotals.mobile) }}</p></div>
+            <div><p class="stat-label">Other</p><p class="display stat-sm">{{ money(paymentTotals.other) }}</p></div>
+            <div><p class="stat-label">Petty expenses</p><p class="display stat-sm text-[#9c4343]">{{ money(pettyTotalToday) }}</p></div>
+            <div><p class="stat-label">Open tills</p><p class="display stat-sm">{{ openTills.length }}</p></div>
+            <div><p class="stat-label">Over / short (closed tills)</p><p class="display stat-sm" :class="varianceToday < -0.005 ? 'text-[#9c4343]' : varianceToday > 0.005 ? 'text-[#8a6234]' : 'text-[#3f7a54]'">{{ money(varianceToday) }}</p></div>
+            <div><p class="stat-label">Cash not linked to a till</p><p class="display stat-sm" :class="unassignedCashToday > 0 ? 'text-[#9c4343]' : ''">{{ money(unassignedCashToday) }}</p></div>
+          </div>
+          <p class="hint max-w-[80ch]">Each payment is stamped with the cashier who took it and their open till. A till’s expected cash = its opening float + cash it took − cash it paid out. Expected cash stays hidden until the cashier has counted the drawer.</p>
+        </section>
+
+        <div class="overflow-x-auto">
+          <table class="min-w-[980px]">
+            <thead>
+              <tr>
+                <th>Business date</th>
+                <th>Till</th>
+                <th>Shift</th>
+                <th>Cashier</th>
+                <th>Status</th>
+                <th class="r">Opening float</th>
+                <th class="r">Taken</th>
+                <th class="r">Expected cash</th>
+                <th class="r">Counted</th>
+                <th class="r">Over / short</th>
+                <th class="pr-5 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="till in filteredTills" :key="till.id">
+                <td class="text-[var(--muted)]">{{ formatDate(till.businessDate) }}</td>
+                <td class="font-medium">{{ till.name }}</td>
+                <td class="text-[var(--muted)]">{{ till.shift || '—' }}</td>
+                <td class="text-[var(--muted)]">{{ till.openedBy }}<span v-if="till.openedBy === currentCashier" class="tag ml-2">You</span></td>
+                <td><span class="pill" :class="till.status === 'Open' ? 'tone-info' : 'tone-warn'">{{ till.status }}</span></td>
+                <td class="r tabular-nums">{{ money(till.openingAmount) }}</td>
+                <td class="r tabular-nums">{{ money(tillTakings(till)) }}</td>
+                <td class="r tabular-nums text-[var(--muted)]">{{ till.status === 'Closed' ? money(till.expectedAmount ?? 0) : 'Hidden until count' }}</td>
+                <td class="r tabular-nums">{{ till.closingAmount === undefined ? '—' : money(till.closingAmount) }}</td>
+                <td class="r font-semibold tabular-nums" :class="(till.variance || 0) < -0.005 ? 'text-[#9c4343]' : (till.variance || 0) > 0.005 ? 'text-[#8a6234]' : 'text-[#3f7a54]'">{{ till.variance === undefined ? '—' : money(till.variance) }}</td>
+                <td class="pr-5 text-right">
+                  <div class="flex justify-end gap-2">
+                    <button class="btn btn-sm" @click="detailTill = till"><ListChecks :size="12" /> Shift report</button>
+                    <button v-if="till.status === 'Open' && till.openedBy === currentCashier" class="btn btn-primary btn-sm" @click="startCloseTill(till)">Count &amp; close</button>
+                    <span v-else-if="till.status === 'Open'" class="hint self-center">Only {{ till.openedBy }} can close</span>
+                  </div>
+                </td>
+              </tr>
+              <tr v-if="filteredTills.length === 0">
+                <td colspan="11" class="py-14 text-center">
+                  <p class="font-medium">No till sessions recorded</p>
+                  <p class="hint mt-1">Open a till to record the starting cash float.</p>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </template>
 
       <template v-else>
-        <div class="flex flex-col gap-3 border-b border-[#ece7ee] px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-5"><div class="flex flex-wrap items-center gap-2"><label class="ledger-search"><Search :size="14" /><span class="sr-only">Search petty expenses</span><input v-model="search" placeholder="Search expense, payee, reference" /></label><span class="text-[9px] text-[#8c858f]">{{ filteredExpenses.length }} records</span></div><div class="flex flex-wrap items-center gap-1.5"><span class="flex items-center gap-1 text-[9px] text-[#8c858f]"><CalendarDays :size="12" /> Date:</span><button v-for="dateOption in (['All dates', 'Today', 'Specific date'] as const)" :key="dateOption" class="date-mode-button" :class="dateFilter === dateOption ? 'date-mode-active' : ''" @click="dateFilter = dateOption">{{ dateOption }}</button><label v-if="dateFilter === 'Specific date'" class="date-input-label"><span class="sr-only">Expense date</span><input v-model="specificDate" type="date" class="date-input" /></label></div></div>
-        <div class="grid grid-cols-2 gap-2 border-b border-[#ece7ee] bg-[#fcfafc] px-4 py-3 sm:grid-cols-4 sm:px-5"><div class="expense-summary"><span>Recorded expenses</span><strong>{{ filteredExpenses.filter((item) => item.status === 'Recorded').length }}</strong></div><div class="expense-summary"><span>Total outflow</span><strong>{{ money(filteredExpenses.filter((item) => item.status === 'Recorded').reduce((sum, item) => sum + item.amount, 0)) }}</strong></div><div class="expense-summary"><span>Paid in cash</span><strong>{{ money(filteredExpenses.filter((item) => item.status === 'Recorded' && item.method === 'Cash').reduce((sum, item) => sum + item.amount, 0)) }}</strong></div><div class="expense-summary"><span>Voided</span><strong>{{ filteredExpenses.filter((item) => item.status === 'Voided').length }}</strong></div></div>
-        <div class="overflow-x-auto"><table class="w-full min-w-237.5 border-collapse text-left"><thead><tr class="bg-[#faf8fb]"><th class="reservation-head pl-5">Date</th><th class="reservation-head">Reference</th><th class="reservation-head">Category / description</th><th class="reservation-head">Payee</th><th class="reservation-head">Method</th><th class="reservation-head">Cashier</th><th class="reservation-head text-right">Amount</th><th class="reservation-head">Status</th><th class="reservation-head pr-5"></th></tr></thead><tbody><tr v-for="expense in filteredExpenses" :key="expense.id" class="reservation-row" :class="expense.status === 'Voided' ? 'folio-entry-inactive' : ''"><td class="reservation-cell pl-5 text-[#69767c]">{{ formatDate(expense.date) }}</td><td class="reservation-cell text-[#65428e]">{{ expense.reference || expense.id }}</td><td class="reservation-cell"><span class="font-medium text-[#46565f]">{{ expense.category }}</span><span class="block text-[8px] text-[#8b838f]">{{ expense.description }}<span v-if="expense.voidReason"> · Void: {{ expense.voidReason }}</span></span></td><td class="reservation-cell text-[#5f6d74]">{{ expense.payee }}</td><td class="reservation-cell text-[#69767c]">{{ expense.method }}</td><td class="reservation-cell text-[#69767c]">{{ expense.cashier }}</td><td class="reservation-cell text-right font-medium" :class="expense.status === 'Voided' ? 'line-through text-[#948b98]' : 'text-[#a25454]'">{{ money(expense.amount) }}</td><td class="reservation-cell"><span class="folio-entry-status" :class="expense.status === 'Voided' ? 'folio-entry-status-muted' : ''">{{ expense.status }}</span></td><td class="reservation-cell pr-5 text-right"><button v-if="expense.status === 'Recorded'" class="folio-row-action folio-void-button" @click="startVoidExpense(expense)">Void record</button></td></tr><tr v-if="filteredExpenses.length === 0"><td colspan="9" class="py-14 text-center"><FileText :size="18" class="mx-auto text-[#a79aaf]" /><p class="mt-2 text-[11px] font-medium text-[#5c5264]">No petty expenses recorded</p><p class="mt-1 text-[9px] text-[#948b98]">Use Record petty expense to add a cash or other payment outflow.</p></td></tr></tbody></table></div>
+        <div class="flex flex-col gap-3 border-b border-[var(--rule)] px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+          <div class="flex flex-wrap items-center gap-3">
+            <label class="relative block w-full sm:w-[300px]">
+              <span class="sr-only">Search petty expenses</span>
+              <Search :size="14" class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-[#8a8192]" />
+              <input v-model="search" class="input pl-9" placeholder="Search expense, payee, reference" />
+            </label>
+            <span class="hint tabular-nums">{{ filteredExpenses.length }} records</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-1">
+            <span class="mr-2 text-xs text-[var(--muted)]">Date</span>
+            <button v-for="dateOption in (['All dates', 'Today', 'Specific date'] as const)" :key="dateOption" class="chip" :class="dateFilter === dateOption ? 'chip-on' : ''" @click="dateFilter = dateOption">{{ dateOption }}</button>
+            <label v-if="dateFilter === 'Specific date'" class="ml-2"><span class="sr-only">Expense date</span><input v-model="specificDate" type="date" class="input w-[150px]" /></label>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-x-8 gap-y-5 border-b border-[var(--rule)] px-5 py-5 sm:grid-cols-4">
+          <div><p class="stat-label">Recorded expenses</p><p class="display stat-sm">{{ filteredExpenses.filter((item) => item.status === 'Recorded').length }}</p></div>
+          <div><p class="stat-label">Total outflow</p><p class="display stat-sm">{{ money(filteredExpenses.filter((item) => item.status === 'Recorded').reduce((sum, item) => sum + item.amount, 0)) }}</p></div>
+          <div><p class="stat-label">Paid in cash</p><p class="display stat-sm">{{ money(filteredExpenses.filter((item) => item.status === 'Recorded' && item.method === 'Cash').reduce((sum, item) => sum + item.amount, 0)) }}</p></div>
+          <div><p class="stat-label">Voided</p><p class="display stat-sm">{{ filteredExpenses.filter((item) => item.status === 'Voided').length }}</p></div>
+        </div>
+
+        <div class="overflow-x-auto">
+          <table class="min-w-[980px]">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Reference</th>
+                <th>Category / description</th>
+                <th>Payee</th>
+                <th>Method</th>
+                <th>Cashier</th>
+                <th class="r">Amount</th>
+                <th>Status</th>
+                <th class="pr-5"><span class="sr-only">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="expense in filteredExpenses" :key="expense.id" :class="expense.status === 'Voided' ? 'text-[#9a919f]' : ''">
+                <td class="text-[var(--muted)]">{{ formatDate(expense.date) }}</td>
+                <td class="text-[var(--plum)] tabular-nums">{{ expense.reference || expense.id }}</td>
+                <td class="whitespace-normal">
+                  <span class="block font-medium">{{ expense.category }}</span>
+                  <span class="block text-xs text-[var(--muted)]">{{ expense.description }}<span v-if="expense.voidReason"> · Void: {{ expense.voidReason }}</span></span>
+                </td>
+                <td>{{ expense.payee }}</td>
+                <td class="text-[var(--muted)]">{{ expense.method }}</td>
+                <td class="text-[var(--muted)]">{{ expense.cashier }}</td>
+                <td class="r font-semibold tabular-nums" :class="expense.status === 'Voided' ? 'line-through' : 'text-[#9c4343]'">{{ money(expense.amount) }}</td>
+                <td><span class="pill" :class="expense.status === 'Voided' ? 'tone-muted' : 'tone-ok'">{{ expense.status }}</span></td>
+                <td class="pr-5 text-right"><button v-if="expense.status === 'Recorded'" class="btn btn-sm btn-danger" @click="startVoidExpense(expense)">Void record</button></td>
+              </tr>
+              <tr v-if="filteredExpenses.length === 0">
+                <td colspan="9" class="py-14 text-center">
+                  <p class="font-medium">No petty expenses recorded</p>
+                  <p class="hint mt-1">Use Record petty expense to add a cash or other payment outflow.</p>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </template>
     </div>
   </section>
 
-  <div v-if="showExpenseForm" class="modal-backdrop" @click.self="showExpenseForm = false"><section class="expense-modal" role="dialog" aria-modal="true" aria-labelledby="expense-title"><header class="flex items-start justify-between border-b border-[#ece7ee] px-5 py-4"><div><p class="eyebrow">Cashiering · cash control</p><h2 id="expense-title" class="mt-1 font-serif text-[22px] text-[#30243e]">Record petty expense</h2><p class="mt-1 text-[10px] text-[#7d7583]">Record an expense and keep the receipt details on file.</p></div><button class="rounded-md p-1.5 text-[#8c858f] hover:bg-[#f4f0f5]" aria-label="Close expense form" @click="showExpenseForm = false"><X :size="16" /></button></header><div class="grid grid-cols-1 gap-3 px-5 py-4 sm:grid-cols-2"><label class="form-label">Expense date<input v-model="expenseDate" type="date" :max="today" class="form-input" /></label><label class="form-label">Category<select v-model="expenseCategory" class="form-input"><option>Supplies</option><option>Food &amp; beverage</option><option>Transport</option><option>Maintenance</option><option>Guest amenity</option><option>Staff expense</option><option>Other</option></select></label><label class="form-label sm:col-span-2">Description<input v-model="expenseDescription" class="form-input" placeholder="What was purchased or paid for?" /></label><label class="form-label">Paid to<input v-model="expensePayee" class="form-input" placeholder="Vendor or recipient" /></label><label class="form-label">Amount (₱)<input v-model="expenseAmount" type="number" min="0.01" step="0.01" class="form-input" placeholder="0.00" /></label><label class="form-label">Payment method<select v-model="expenseMethod" class="form-input"><option>Cash</option><option>Mobile money</option><option>Card</option><option>Bank transfer</option></select></label><label class="form-label">Receipt / reference<input v-model="expenseReference" class="form-input" placeholder="Receipt number (optional)" /></label><label class="form-label sm:col-span-2">Notes<textarea v-model="expenseNotes" class="form-input h-20 py-2" placeholder="Optional notes for the cashier log" /></label><p v-if="expenseError" class="sm:col-span-2 flex items-center gap-2 text-[10px] text-[#a25454]"><CircleAlert :size="13" />{{ expenseError }}</p></div><footer class="flex justify-end gap-2 border-t border-[#ece7ee] px-5 py-3"><button class="secondary-button" @click="showExpenseForm = false">Cancel</button><button class="arrival-action-primary" @click="recordExpense"><Check :size="13" /> Record expense</button></footer></section></div>
+  <div v-if="showExpenseForm" class="ledger backdrop" @click.self="showExpenseForm = false">
+    <section class="dialog w-[min(620px,calc(100vw-32px))]" role="dialog" aria-modal="true" aria-labelledby="expense-title">
+      <header class="flex items-start justify-between gap-4 border-b border-[var(--rule)] px-6 py-5">
+        <div>
+          <p class="text-sm text-[var(--muted)]">Cash control</p>
+          <h2 id="expense-title" class="display mt-1 text-2xl leading-tight font-semibold">Record petty expense</h2>
+          <p class="mt-1 text-sm text-[var(--muted)]">Record an expense and keep the receipt details on file.</p>
+        </div>
+        <button class="icon-btn" aria-label="Close expense form" @click="showExpenseForm = false"><X :size="16" /></button>
+      </header>
+      <div class="grid grid-cols-1 gap-4 overflow-y-auto px-6 py-5 sm:grid-cols-2">
+        <label class="field">Business date
+          <input :value="businessDate" type="date" class="input" disabled title="Expenses are recorded on the current business date" />
+        </label>
+        <label class="field">Category
+          <select v-model="expenseCategory" class="select"><option>Supplies</option><option>Food &amp; beverage</option><option>Transport</option><option>Maintenance</option><option>Guest amenity</option><option>Staff expense</option><option>Other</option></select>
+        </label>
+        <label class="field sm:col-span-2">Description
+          <input v-model="expenseDescription" class="input" placeholder="What was purchased or paid for?" />
+        </label>
+        <label class="field">Paid to
+          <input v-model="expensePayee" class="input" placeholder="Vendor or recipient" />
+        </label>
+        <label class="field">Amount (₱)
+          <input v-model="expenseAmount" class="input tabular-nums" type="number" min="0.01" step="0.01" placeholder="0.00" />
+        </label>
+        <label class="field">Payment method
+          <select v-model="expenseMethod" class="select"><option>Cash</option><option>Mobile money</option><option>Card</option><option>Bank transfer</option></select>
+        </label>
+        <label class="field">Receipt / reference
+          <input v-model="expenseReference" class="input" placeholder="Receipt number (optional)" />
+        </label>
+        <label class="field sm:col-span-2">Notes
+          <textarea v-model="expenseNotes" class="input h-20 py-2" placeholder="Optional notes for the cashier log"></textarea>
+        </label>
+        <p v-if="expenseError" class="sm:col-span-2 text-sm text-[#9c4343]">{{ expenseError }}</p>
+      </div>
+      <footer class="flex justify-end gap-2 border-t border-[var(--rule)] px-6 py-4">
+        <button class="btn" @click="showExpenseForm = false">Cancel</button>
+        <button class="btn btn-primary" @click="recordExpense"><Check :size="14" /> Record expense</button>
+      </footer>
+    </section>
+  </div>
 
-  <div v-if="voidExpense" class="modal-backdrop" @click.self="voidExpense = null"><section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="void-expense-title"><h2 id="void-expense-title" class="text-[13px] font-semibold text-[#493d50]">Void petty expense?</h2><p class="mt-1 text-[10px] text-[#807884]">{{ voidExpense.id }} · {{ voidExpense.description }} · {{ money(voidExpense.amount) }}</p><label class="form-label mt-4">Reason<input v-model="voidReason" class="form-input" placeholder="Reason required; record will be retained" /></label><p v-if="voidError" class="mt-2 text-[9px] text-[#a25454]">{{ voidError }}</p><div class="mt-4 flex justify-end gap-2"><button class="secondary-button" @click="voidExpense = null">Cancel</button><button class="folio-void-confirm" @click="confirmVoidExpense">Void record</button></div></section></div>
+  <div v-if="voidExpense" class="ledger backdrop" @click.self="voidExpense = null">
+    <section class="dialog w-[min(460px,calc(100vw-32px))] p-6" role="dialog" aria-modal="true" aria-labelledby="void-expense-title">
+      <h2 id="void-expense-title" class="display text-2xl font-semibold">Void petty expense?</h2>
+      <p class="mt-2 text-sm text-[var(--muted)]">{{ voidExpense.id }} · {{ voidExpense.description }} · {{ money(voidExpense.amount) }}</p>
+      <label class="field mt-5">Reason
+        <input v-model="voidReason" class="input" placeholder="Reason required; the record is kept" />
+      </label>
+      <p v-if="voidError" class="mt-2 text-sm text-[#9c4343]">{{ voidError }}</p>
+      <div class="mt-6 flex justify-end gap-2">
+        <button class="btn" @click="voidExpense = null">Cancel</button>
+        <button class="btn btn-danger" @click="confirmVoidExpense">Void record</button>
+      </div>
+    </section>
+  </div>
 
-  <div v-if="showOpenTill" class="modal-backdrop" @click.self="showOpenTill = false"><section class="expense-modal" role="dialog" aria-modal="true" aria-labelledby="open-till-title"><header class="flex items-start justify-between border-b border-[#ece7ee] px-5 py-4"><div><p class="eyebrow">Cashiering · shift control</p><h2 id="open-till-title" class="mt-1 font-serif text-[22px] text-[#30243e]">Open front desk till</h2></div><button class="rounded-md p-1.5 text-[#8c858f] hover:bg-[#f4f0f5]" aria-label="Close till form" @click="showOpenTill = false"><X :size="16" /></button></header><div class="grid grid-cols-1 gap-3 px-5 py-4 sm:grid-cols-2"><label class="form-label sm:col-span-2">Business date<input v-model="tillBusinessDate" type="date" :max="today" class="form-input" /></label><label class="form-label">Till<select v-model="tillName" class="form-input"><option>Cash</option><option>Till 2</option><option>Till 3</option></select></label><label class="form-label">Opening amount (₱)<input v-model="tillOpeningAmount" type="number" min="0" step="0.01" class="form-input" placeholder="0.00" /></label><label class="form-label sm:col-span-2">Notes (optional)<input v-model="tillOpeningNotes" class="form-input" placeholder="Opening float notes" /></label><p v-if="tillError" class="sm:col-span-2 text-[10px] text-[#a25454]">{{ tillError }}</p></div><footer class="flex justify-end gap-2 border-t border-[#ece7ee] px-5 py-3"><button class="secondary-button" @click="showOpenTill = false">Cancel</button><button class="arrival-action-primary" @click="createTill"><Check :size="13" /> Open shift</button></footer></section></div>
+  <div v-if="showOpenTill" class="ledger backdrop" @click.self="showOpenTill = false">
+    <section class="dialog w-[min(620px,calc(100vw-32px))]" role="dialog" aria-modal="true" aria-labelledby="open-till-title">
+      <header class="flex items-start justify-between gap-4 border-b border-[var(--rule)] px-6 py-5">
+        <div>
+          <p class="text-sm text-[var(--muted)]">Shift control</p>
+          <h2 id="open-till-title" class="display mt-1 text-2xl leading-tight font-semibold">Open front desk till</h2>
+        </div>
+        <button class="icon-btn" aria-label="Close till form" @click="showOpenTill = false"><X :size="16" /></button>
+      </header>
+      <div class="grid grid-cols-1 gap-4 overflow-y-auto px-6 py-5 sm:grid-cols-2">
+        <p class="sm:col-span-2 border-l-2 border-[var(--plum)] bg-[var(--plum-wash)] px-4 py-2.5 text-sm">Cashier: <strong>{{ currentCashier }}</strong>. Every payment you take while this till is open will be counted against it.<template v-if="myCashbox"> Float taken from your cashbox, <strong>{{ myCashbox.name }}</strong>.</template></p>
+        <label class="field">Business date
+          <input :value="businessDate" type="date" class="input" disabled title="Tills open on the current business date" />
+        </label>
+        <label class="field">Shift
+          <select v-model="tillShift" class="select"><option v-for="shift in shifts" :key="shift">{{ shift }}</option></select>
+        </label>
+        <label class="field">Till
+          <select v-model="tillName" class="select"><option v-for="name in tillNames" :key="name">{{ name }}</option></select>
+        </label>
+        <label class="field">Opening float (₱)
+          <input v-model="tillOpeningAmount" class="input tabular-nums" type="number" min="0" step="0.01" placeholder="0.00" />
+        </label>
+        <label class="field sm:col-span-2">Notes (optional)
+          <input v-model="tillOpeningNotes" class="input" placeholder="Opening float notes" />
+        </label>
+        <p v-if="tillError" class="sm:col-span-2 text-sm text-[#9c4343]">{{ tillError }}</p>
+      </div>
+      <footer class="flex justify-end gap-2 border-t border-[var(--rule)] px-6 py-4">
+        <button class="btn" @click="showOpenTill = false">Cancel</button>
+        <button class="btn btn-primary" @click="createTill"><Check :size="14" /> Open shift</button>
+      </footer>
+    </section>
+  </div>
 
-  <div v-if="closingTill" class="modal-backdrop" @click.self="closingTill = null"><section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="close-till-title"><h2 id="close-till-title" class="text-[13px] font-semibold text-[#493d50]">Close {{ closingTill.name }}?</h2><p class="mt-1 text-[10px] text-[#807884]">Expected cash: {{ money(expectedTillCash(closingTill)) }}</p><label class="form-label mt-4">Counted closing cash (₱)<input v-model="tillClosingAmount" type="number" min="0" step="0.01" class="form-input" /></label><p v-if="closeTillError" class="mt-2 text-[9px] text-[#a25454]">{{ closeTillError }}</p><div class="mt-4 flex justify-end gap-2"><button class="secondary-button" @click="closingTill = null">Cancel</button><button class="arrival-action-primary" @click="closeTill">Close till</button></div></section></div>
+  <div v-if="closingTill" class="ledger backdrop" @click.self="closingTill = null">
+    <section class="dialog w-[min(460px,calc(100vw-32px))] p-6" role="dialog" aria-modal="true" aria-labelledby="close-till-title">
+      <p class="text-sm text-[var(--muted)]">Blind count</p>
+      <h2 id="close-till-title" class="display mt-1 text-2xl font-semibold">Count and close {{ closingTill.name }}</h2>
+      <p class="mt-2 text-sm leading-5 text-[var(--muted)]">Count the cash in the drawer, including the {{ money(closingTill.openingAmount) }} float. The expected amount is shown only after you enter your count, so the count stays honest.</p>
+      <label class="mt-5 flex items-center gap-2 text-sm text-[var(--muted)]"><input v-model="countByDenomination" type="checkbox" class="accent-[#35004b]" /> Count by denomination</label>
+      <div v-if="countByDenomination" class="mt-3">
+        <DenominationCount v-model="closingCounts" />
+      </div>
+      <label class="field mt-5">Cash counted (₱)
+        <input v-model="tillClosingAmount" class="input tabular-nums" type="number" min="0" step="0.01" placeholder="0.00" :readonly="countByDenomination" />
+      </label>
+      <label v-if="closeTillError" class="field mt-4">Explain the difference
+        <input v-model="tillVarianceNote" class="input" placeholder="e.g. change given wrongly to room 203" />
+      </label>
+      <p v-if="closeTillError" class="mt-2 text-sm text-[#9c4343]">{{ closeTillError }}</p>
+      <div class="mt-6 flex justify-end gap-2">
+        <button class="btn" @click="closingTill = null">Cancel</button>
+        <button class="btn btn-primary" @click="closeTill">Submit count &amp; close</button>
+      </div>
+    </section>
+  </div>
+
+  <div v-if="closeResult" class="ledger backdrop" @click.self="closeResult = null">
+    <section class="dialog w-[min(460px,calc(100vw-32px))] p-6" role="dialog" aria-modal="true" aria-labelledby="close-result-title">
+      <p class="text-sm text-[var(--muted)]">Till closed</p>
+      <h2 id="close-result-title" class="display mt-1 text-2xl font-semibold">{{ closeResult.name }} · {{ closeResult.shift }} shift</h2>
+      <p class="mt-1 text-sm text-[var(--muted)]">Closed by {{ closeResult.closedBy }}</p>
+      <div class="mt-5 grid grid-cols-3 gap-5">
+        <div><p class="stat-label">Expected</p><p class="display stat-sm">{{ money(closeResult.expectedAmount || 0) }}</p></div>
+        <div><p class="stat-label">Counted</p><p class="display stat-sm">{{ money(closeResult.closingAmount || 0) }}</p></div>
+        <div><p class="stat-label">{{ (closeResult.variance || 0) < 0 ? 'Short' : (closeResult.variance || 0) > 0 ? 'Over' : 'Balanced' }}</p><p class="display stat-sm" :class="(closeResult.variance || 0) < -0.005 ? 'text-[#9c4343]' : 'text-[#3f7a54]'">{{ money(closeResult.variance || 0) }}</p></div>
+      </div>
+      <p v-if="closeResult.varianceNote" class="mt-4 text-sm text-[var(--muted)]">Note: {{ closeResult.varianceNote }}</p>
+      <div class="mt-6 flex justify-end"><button class="btn btn-primary" @click="closeResult = null">Done</button></div>
+    </section>
+  </div>
+
+  <div v-if="detailTill" class="ledger backdrop" @click.self="detailTill = null">
+    <section class="dialog w-[min(680px,calc(100vw-32px))]" role="dialog" aria-modal="true" aria-labelledby="shift-report-title">
+      <header class="flex items-start justify-between gap-4 border-b border-[var(--rule)] px-6 py-5">
+        <div>
+          <p class="text-sm text-[var(--muted)]">Shift report</p>
+          <h2 id="shift-report-title" class="display mt-1 text-2xl leading-tight font-semibold">{{ detailTill.name }} · {{ detailTill.shift || 'Shift' }}</h2>
+          <p class="mt-1 text-sm text-[var(--muted)]">{{ detailTill.openedBy }} · opened {{ formatTime(detailTill.openedAt) }}<span v-if="detailTill.closedAt"> · closed {{ formatTime(detailTill.closedAt) }}</span></p>
+        </div>
+        <button class="icon-btn" aria-label="Close shift report" @click="detailTill = null"><X :size="16" /></button>
+      </header>
+      <div class="flex-1 overflow-y-auto px-2 py-2">
+        <table class="min-w-[560px]">
+          <thead>
+            <tr><th>Time</th><th>Type</th><th>Detail</th><th>Method</th><th class="r">Amount</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>{{ formatTime(detailTill.openedAt) }}</td>
+              <td>Opening float</td>
+              <td>{{ detailTill.openingNotes || '—' }}</td>
+              <td>Cash</td>
+              <td class="r tabular-nums">{{ money(detailTill.openingAmount) }}</td>
+            </tr>
+            <tr v-for="(row, index) in tillMovements(detailTill)" :key="index">
+              <td>{{ formatTime(row.at) }}</td>
+              <td>{{ row.kind }}</td>
+              <td class="whitespace-normal">{{ row.detail }}</td>
+              <td>{{ row.method }}</td>
+              <td class="r font-semibold tabular-nums" :class="row.amount < 0 ? 'text-[#9c4343]' : 'text-[#3f7a54]'">{{ money(row.amount) }}</td>
+            </tr>
+            <tr v-if="tillMovements(detailTill).length === 0">
+              <td colspan="5" class="py-6 text-center text-[var(--muted)]">No payments taken through this till yet.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <footer class="flex items-center justify-between gap-5 border-t border-[var(--rule)] px-6 py-4 text-sm">
+        <span class="text-[var(--muted)]">Taken <span class="font-semibold text-[var(--ink)] tabular-nums">{{ money(tillTakings(detailTill)) }}</span></span>
+        <span v-if="detailTill.status === 'Closed'" class="font-semibold tabular-nums">Expected cash {{ money(detailTill.expectedAmount || 0) }}</span>
+        <span v-else class="text-[var(--muted)]">Expected cash hidden until count</span>
+      </footer>
+    </section>
+  </div>
 </template>
+
+
+<style scoped src="./cashiering.css"></style>

@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { ArrowRightLeft, BedDouble, Check, CircleAlert, DoorOpen, Info } from '@lucide/vue'
-import { dateKey, housekeepingRooms, reservations } from '@/features/front-office/stores/reservations'
+import { computed, nextTick, ref } from 'vue'
+import { ArrowRight, BedDouble, Check, CircleAlert, DoorOpen, X } from '@lucide/vue'
+import { reservations } from '@/features/front-office/stores/reservations'
+import { housekeepingRooms as floorRooms } from '@/features/housekeeping/stores/housekeeping'
+import { api } from '@/api/frontOffice'
+import { roomIdFor, saveAndReload } from '@/features/front-office/stores/frontOfficeData'
+import { addBellTask } from '@/features/front-office/stores/bell'
+import { formatHotelDate } from '@/utils/time'
 
-const today = dateKey(new Date())
-const roomNumbers = Array.from({ length: 60 }, (_, index) => `${Math.floor(index / 15) + 1}${String((index % 15) + 1).padStart(2, '0')}`)
-const roomTypeNames = ['Deluxe King', 'Deluxe Twin', 'Garden Suite', 'Courtyard Studio']
 const selectedReservationId = ref('')
 const destinationRoom = ref('')
 const transferReason = ref('')
@@ -17,38 +19,48 @@ const inHouseGuests = computed(() => reservations.value.filter((reservation) => 
 const selectedGuest = computed(() => inHouseGuests.value.find((reservation) => reservation.id === selectedReservationId.value) || null)
 
 function roomType(roomNumber: string) {
-  const floorIndex = Number(roomNumber.slice(0, 1)) - 1
-  const roomIndex = Number(roomNumber.slice(-2)) - 1
-  return roomTypeNames[(roomIndex + floorIndex) % roomTypeNames.length] || 'Standard'
+  return floorRooms.value.find((room) => room.number === roomNumber)?.type || '—'
 }
 
-function demoRoomReservation(roomNumber: string) {
-  const floorIndex = Number(roomNumber.slice(0, 1)) - 1
-  const roomIndex = Number(roomNumber.slice(-2)) - 1
-  if ([4, 9, 14].includes(roomIndex) || roomIndex % 3 !== floorIndex % 3) return null
-  const arrival = new Date()
-  arrival.setDate(arrival.getDate() + (roomIndex % 5) - 1)
-  const departure = new Date(arrival)
-  departure.setDate(departure.getDate() + (roomIndex % 3) + 1)
-  return { arrival: dateKey(arrival), departure: dateKey(departure) }
-}
-
-const vacantRooms = computed(() => roomNumbers.filter((room) => {
-  if (!selectedGuest.value || room === selectedGuest.value.room || housekeepingRooms.value.includes(room)) return false
-  const roomNumber = Number(room.slice(-2))
-  if ([5, 10, 15].includes(roomNumber)) return false
-  const roomReservation = demoRoomReservation(room)
-  if (roomReservation && selectedGuest.value.checkIn < roomReservation.departure && selectedGuest.value.checkOut > roomReservation.arrival) return false
-  return !reservations.value.some((reservation) => reservation.id !== selectedGuest.value?.id
-    && reservation.room === room
+// A guest can only move into a vacant, clean room that nobody else holds for the rest of their stay.
+const vacantRooms = computed(() => floorRooms.value.filter((room) => {
+  const guest = selectedGuest.value
+  if (!guest || room.number === guest.room || room.statusCode !== 'VC') return false
+  return !reservations.value.some((reservation) => reservation.id !== guest.id
+    && reservation.room === room.number
     && !['Cancelled', 'No show', 'Checked out'].includes(reservation.status)
-    && selectedGuest.value!.checkIn < reservation.checkOut
-    && selectedGuest.value!.checkOut > reservation.checkIn)
-}))
+    && guest.checkIn < reservation.checkOut
+    && guest.checkOut > reservation.checkIn)
+}).map((room) => room.number))
 
 function formatDate(value: string) {
-  return new Date(`${value}T12:00:00`).toLocaleDateString('en-SG', { day: '2-digit', month: '2-digit', year: 'numeric' })
+  return formatHotelDate(value, { day: 'numeric', month: 'short' })
 }
+function nights(checkIn: string, checkOut: string) {
+  return Math.max(0, Math.round((Date.parse(`${checkOut}T00:00:00Z`) - Date.parse(`${checkIn}T00:00:00Z`)) / 86_400_000))
+}
+// In-house guests in room order, so the list reads like the room rack.
+const guestList = computed(() => [...inHouseGuests.value].sort((a, b) => a.room.localeCompare(b.room, undefined, { numeric: true })))
+
+// The move dialog opens for one guest; focus returns to that guest's button when it closes.
+const showTransfer = ref(false)
+const transferDialog = ref<HTMLElement | null>(null)
+let transferOpener: HTMLElement | null = null
+async function openTransfer(reservationId: string) {
+  transferOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  selectedReservationId.value = reservationId
+  selectGuest()
+  showTransfer.value = true
+  await nextTick()
+  transferDialog.value?.querySelector<HTMLElement>('button[aria-pressed], select')?.focus()
+}
+function closeTransfer() {
+  showTransfer.value = false
+  void nextTick(() => transferOpener?.focus())
+}
+// Rooms of the guest's own type come first; a different type is a change of room category.
+const sameTypeRooms = computed(() => vacantRooms.value.filter((room) => selectedGuest.value && roomType(room) === roomType(selectedGuest.value.room)))
+const otherTypeRooms = computed(() => vacantRooms.value.filter((room) => !sameTypeRooms.value.includes(room)))
 
 function selectGuest() {
   destinationRoom.value = ''
@@ -58,10 +70,11 @@ function selectGuest() {
   transferNotice.value = ''
 }
 
-function transferGuest() {
+async function transferGuest() {
   transferError.value = ''
   transferNotice.value = ''
-  if (!selectedGuest.value) {
+  const guest = selectedGuest.value
+  if (!guest?.apiId) {
     transferError.value = 'Choose an in-house guest first.'
     return
   }
@@ -74,64 +87,186 @@ function transferGuest() {
     transferError.value = 'Choose a reason for the room transfer.'
     return
   }
-
-  const oldRoom = selectedGuest.value.room
-  const guestName = selectedGuest.value.guest
-  selectedGuest.value.roomTransferHistory ||= []
-  selectedGuest.value.roomTransferHistory.push({ fromRoom: oldRoom, toRoom: destinationRoom.value, date: today, reason })
-  selectedGuest.value.room = destinationRoom.value
-  if (!housekeepingRooms.value.includes(oldRoom)) housekeepingRooms.value.push(oldRoom)
-  transferNotice.value = `${guestName} has been transferred from room ${oldRoom} to room ${destinationRoom.value}. Room ${oldRoom} is now waiting for housekeeping.`
+  const roomId = roomIdFor(destinationRoom.value)
+  if (!roomId) return
+  const oldRoom = guest.room
+  const newRoom = destinationRoom.value
+  const reservationId = guest.apiId
+  // The server moves the stay, marks the old room dirty and the new one occupied.
+  transferError.value = await saveAndReload(() => api.transferRoom(reservationId, roomId, reason))
+  if (transferError.value) return
+  // The bell desk moves the guest's luggage. Bell tasks live in the app only.
+  addBellTask({ kind: 'Room move', room: newRoom, fromRoom: oldRoom, guest: guest.guest, reservationId: guest.id, note: `Room transfer: ${reason}` })
+  showTransfer.value = false
+  transferNotice.value = `${guest.guest} has been transferred from room ${oldRoom} to room ${newRoom}. Room ${oldRoom} is now waiting for housekeeping, and the bell desk has a task to move the luggage.`
   selectedReservationId.value = ''
   destinationRoom.value = ''
   transferReason.value = ''
   otherReason.value = ''
 }
+
+const transferHistory = computed(() => reservations.value.flatMap((reservation) => [...(reservation.roomTransferHistory || [])].reverse().map((transfer, index) => ({
+  key: `${reservation.id}-${index}`,
+  guest: reservation.guest,
+  ...transfer,
+}))))
 </script>
 
 <template>
-  <section>
-    <div class="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-      <div>
-        <h1 class="font-serif text-[32px] font-medium leading-tight tracking-[-0.035em] text-[#30243e] sm:text-[36px]">Room transfer</h1>
-        <p class="mt-2 text-[12px] text-[#748087]">Move an in-house guest to a vacant room and keep their stay details intact.</p>
-      </div>
-      <div class="inline-flex items-center gap-2 self-start rounded-md border border-[#e7dfed] bg-[#fffdfb] px-3 py-2 text-[10px] text-[#74647f] sm:self-auto"><BedDouble :size="14" class="text-[#805ca0]" /> {{ inHouseGuests.length }} in-house {{ inHouseGuests.length === 1 ? 'guest' : 'guests' }}</div>
+  <section class="text-[var(--ink)] [--plum:#35004b] [--plum-soft:#f1e9f5] [--ink:#22182a] [--muted:#675e70] [--line:#e6e0eb] [--canvas:#f7f5f9] [&_button:focus-visible]:outline-2 [&_button:focus-visible]:outline-[var(--plum)] [&_button:focus-visible]:outline-offset-2 [&_select:focus-visible]:outline-2 [&_select:focus-visible]:outline-[var(--plum)] [&_input:focus-visible]:outline-2 [&_input:focus-visible]:outline-[var(--plum)]">
+    <header class="border-b border-[var(--line)] pb-[14px]">
+      <h1 class="text-2xl leading-[1.2] font-bold tracking-[-0.015em] text-[var(--plum)]">Room transfer</h1>
+      <p class="mt-[2px] max-w-[70ch] text-sm text-[var(--muted)]">Move an in-house guest to another room. Dates, charges and payments stay on the same reservation.</p>
+    </header>
+
+    <div v-if="transferNotice" role="status" class="mt-[16px] flex items-start gap-[8px] rounded-sm bg-[#e6f3ec] px-[14px] py-[10px] text-sm text-[#17603f]">
+      <Check :size="16" class="mt-[2px] shrink-0" aria-hidden="true" />
+      <span>{{ transferNotice }}</span>
     </div>
 
-    <div v-if="transferNotice" class="mt-5 flex items-start gap-2 rounded-md border border-[#d9e8de] bg-[#f3f8f4] px-4 py-3 text-[11px] text-[#4a7356]"><Check :size="15" class="mt-0.5 shrink-0" /><span>{{ transferNotice }}</span></div>
-
-    <section class="mt-7 max-w-[960px] rounded-lg border border-[#e8e4e9] bg-[#fffdfb] p-4 shadow-[0_2px_8px_rgba(42,32,50,0.035)] sm:p-6">
-      <div class="flex items-center gap-2"><div class="flex size-8 items-center justify-center rounded-md bg-[#f2ebf8] text-[#7047a8]"><ArrowRightLeft :size="15" /></div><div><h2 class="text-[13px] font-semibold text-[#3b3045]">Transfer an in-house guest</h2><p class="mt-0.5 text-[9px] text-[#8c858f]">The guest’s dates, charges, and payments stay on the same reservation.</p></div><Info :size="13" class="ml-1 text-[#a398aa]" /></div>
-
-      <label class="form-label mt-5">Guest<select v-model="selectedReservationId" class="form-input h-[46px] bg-[#f6f4f6]" @change="selectGuest"><option value="">Choose an in-house guest</option><option v-for="reservation in inHouseGuests" :key="reservation.id" :value="reservation.id">{{ reservation.guest }} · Room {{ reservation.room }}</option></select></label>
-
-      <div v-if="selectedGuest" class="mt-4 grid grid-cols-2 gap-x-4 gap-y-3 rounded-md bg-[#faf8fb] p-3 sm:grid-cols-4 sm:px-4">
-        <div><p class="room-transfer-label">Current room</p><p class="room-transfer-value">{{ selectedGuest.room }}</p></div>
-        <div><p class="room-transfer-label">Room type</p><p class="room-transfer-value">{{ roomType(selectedGuest.room) }}</p></div>
-        <div><p class="room-transfer-label">Check-in</p><p class="room-transfer-value">{{ formatDate(selectedGuest.checkIn) }}</p></div>
-        <div><p class="room-transfer-label">Check-out</p><p class="room-transfer-value">{{ formatDate(selectedGuest.checkOut) }}</p></div>
+    <!-- In-house guests: one row each, Move room on the right. -->
+    <section class="mt-[20px]" aria-labelledby="transfer-guests-title">
+      <h2 id="transfer-guests-title" class="flex items-baseline gap-[8px] text-base font-semibold">In-house guests <span class="text-sm font-normal text-[var(--muted)] tabular-nums">{{ guestList.length }}</span></h2>
+      <div v-if="guestList.length" class="mt-[10px] overflow-x-auto rounded-sm border border-[var(--line)] bg-white">
+        <table class="w-full min-w-[760px] border-collapse text-left text-sm">
+          <thead class="bg-[var(--canvas)] text-xs font-semibold tracking-[0.02em] text-[var(--muted)] uppercase">
+            <tr>
+              <th scope="col" class="px-[14px] py-[9px]">Guest</th>
+              <th scope="col" class="px-[14px] py-[9px] text-right">Room</th>
+              <th scope="col" class="px-[14px] py-[9px]">Room type</th>
+              <th scope="col" class="px-[14px] py-[9px]">Stay</th>
+              <th scope="col" class="px-[14px] py-[9px] text-right">Nights</th>
+              <th scope="col" class="px-[14px] py-[9px] text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="reservation in guestList" :key="reservation.id" class="border-t border-[var(--line)] hover:bg-[#fbfafc]">
+              <td class="max-w-[300px] px-[14px] py-[12px]"><p class="truncate text-base font-semibold" :title="reservation.guest">{{ reservation.guest }}</p></td>
+              <td class="px-[14px] py-[12px] text-right text-lg font-bold tabular-nums">{{ reservation.room }}</td>
+              <td class="px-[14px] py-[12px] whitespace-nowrap">{{ roomType(reservation.room) }}</td>
+              <td class="px-[14px] py-[12px] font-semibold whitespace-nowrap tabular-nums">{{ formatDate(reservation.checkIn) }} <span class="font-normal text-[var(--muted)]">→</span> {{ formatDate(reservation.checkOut) }}</td>
+              <td class="px-[14px] py-[12px] text-right tabular-nums">{{ nights(reservation.checkIn, reservation.checkOut) }}</td>
+              <td class="px-[14px] py-[10px] text-right">
+                <button type="button" class="inline-flex min-h-[34px] items-center gap-[6px] rounded-sm bg-[var(--plum)] px-[12px] text-sm font-semibold whitespace-nowrap text-white hover:bg-[#4a0a66]" aria-haspopup="dialog" @click="openTransfer(reservation.id)"><DoorOpen :size="14" aria-hidden="true" /> Move room</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
       </div>
-
-      <label v-if="selectedGuest" class="form-label mt-4">New room<select v-model="destinationRoom" class="form-input h-[46px] bg-[#f6f4f6]"><option value="">Choose a vacant room</option><option v-for="room in vacantRooms" :key="room" :value="room">Room {{ room }} · {{ roomType(room) }}</option></select></label>
-      <p v-if="selectedGuest && vacantRooms.length === 0" class="mt-2 text-[10px] text-[#9a6d51]">No vacant, service-ready rooms are available for this guest’s full remaining stay.</p>
-
-      <label v-if="selectedGuest" class="form-label mt-4">Reason<select v-model="transferReason" class="form-input h-[46px] bg-[#f6f4f6]"><option value="">Why is this guest moving?</option><option>Guest request</option><option>Room issue</option><option>Room upgrade</option><option>Operational reason</option><option>Other</option></select></label>
-      <label v-if="selectedGuest && transferReason === 'Other'" class="form-label mt-3">Transfer details<input v-model="otherReason" class="form-input" placeholder="Why is the guest moving?" /></label>
-
-      <p v-if="transferError" class="mt-3 flex items-center gap-2 text-[10px] text-[#a25454]"><CircleAlert :size="13" /> {{ transferError }}</p>
-      <div v-if="selectedGuest" class="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[#eee9ef] pt-4"><p class="text-[9px] text-[#8f8993]">The old room will be marked Dirty and added to housekeeping.</p><button class="arrival-action-primary" :disabled="!destinationRoom || !transferReason || (transferReason === 'Other' && !otherReason.trim())" @click="transferGuest"><DoorOpen :size="14" /> Transfer guest</button></div>
-
-      <div v-if="inHouseGuests.length === 0" class="py-10 text-center"><BedDouble :size="20" class="mx-auto text-[#a79aaf]" /><h3 class="mt-3 text-[12px] font-medium text-[#4f4657]">No in-house guests to transfer</h3><p class="mt-1 text-[10px] text-[#8d8791]">Guests appear here after they have checked in at the Desk.</p></div>
+      <div v-else class="mt-[10px] rounded-sm border border-dashed border-[var(--line)] bg-white px-[16px] py-[40px] text-center">
+        <BedDouble :size="22" class="mx-auto text-[#a79aaf]" aria-hidden="true" />
+        <p class="mt-[8px] text-base font-semibold">No in-house guests to transfer</p>
+        <p class="mt-[2px] text-sm text-[var(--muted)]">Guests appear here after they check in at the front desk.</p>
+      </div>
     </section>
 
-    <section v-if="reservations.some((reservation) => reservation.roomTransferHistory?.length)" class="mt-6 max-w-[960px] overflow-hidden rounded-lg border border-[#e8e4e9] bg-[#fffdfb]">
-      <div class="border-b border-[#eee9ef] px-4 py-3 sm:px-5"><h2 class="text-[12px] font-semibold text-[#44394c]">Recent room transfers</h2></div>
-      <div class="divide-y divide-[#f0edf1]">
-        <div v-for="reservation in reservations.filter((item) => item.roomTransferHistory?.length)" :key="reservation.id">
-          <div v-for="(transfer, index) in [...(reservation.roomTransferHistory || [])].reverse()" :key="`${reservation.id}-${index}`" class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-[10px] sm:px-5"><span class="font-medium text-[#4e4358]">{{ reservation.guest }}</span><span class="text-[#7e7684]">Room {{ transfer.fromRoom }} <ArrowRightLeft :size="12" class="mx-1 inline text-[#8767a5]" /> Room {{ transfer.toRoom }}</span><span class="text-[#96909a]">{{ formatDate(transfer.date) }} · {{ transfer.reason }}</span></div>
+    <!-- History -->
+    <section class="mt-[32px]" aria-labelledby="transfer-history-title">
+      <h2 id="transfer-history-title" class="flex items-baseline gap-[8px] text-base font-semibold">Room transfers <span class="text-sm font-normal text-[var(--muted)] tabular-nums">{{ transferHistory.length }}</span></h2>
+      <div v-if="transferHistory.length" class="mt-[10px] overflow-x-auto rounded-sm border border-[var(--line)] bg-white">
+        <table class="w-full min-w-[640px] border-collapse text-left text-sm">
+          <thead class="bg-[var(--canvas)] text-xs font-semibold tracking-[0.02em] text-[var(--muted)] uppercase">
+            <tr>
+              <th scope="col" class="px-[14px] py-[9px]">Date</th>
+              <th scope="col" class="px-[14px] py-[9px]">Guest</th>
+              <th scope="col" class="px-[14px] py-[9px] text-right">From</th>
+              <th scope="col" class="px-[14px] py-[9px] text-right">To</th>
+              <th scope="col" class="px-[14px] py-[9px]">Reason</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="transfer in transferHistory" :key="transfer.key" class="border-t border-[var(--line)]">
+              <td class="px-[14px] py-[11px] whitespace-nowrap tabular-nums">{{ formatDate(transfer.date) }}</td>
+              <td class="px-[14px] py-[11px] font-semibold whitespace-nowrap">{{ transfer.guest }}</td>
+              <td class="px-[14px] py-[11px] text-right font-bold tabular-nums text-[var(--muted)]">{{ transfer.fromRoom }}</td>
+              <td class="px-[14px] py-[11px] text-right font-bold tabular-nums">{{ transfer.toRoom }}</td>
+              <td class="px-[14px] py-[11px] text-[var(--muted)]">{{ transfer.reason }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p v-else class="mt-[10px] text-sm text-[var(--muted)]">No room transfers yet.</p>
+    </section>
+
+    <!-- Move room: pick the new room and the reason for one guest. -->
+    <div v-if="showTransfer && selectedGuest" class="fixed inset-0 z-[60] flex items-start justify-center overflow-y-auto bg-[rgb(24_34_39_/_38%)] p-[16px] pt-[8vh]" @click.self="closeTransfer" @keydown.esc="closeTransfer">
+      <section ref="transferDialog" class="w-[min(100%,_620px)] rounded-[10px] border border-[#e8e0ef] bg-white shadow-[0_24px_70px_rgb(35_25_45_/_24%)]" role="dialog" aria-modal="true" aria-labelledby="transfer-title">
+        <header class="flex items-start justify-between gap-[12px] border-b border-[var(--line)] px-[22px] py-[16px]">
+          <div>
+            <h2 id="transfer-title" class="text-lg font-semibold text-[var(--plum)]">Move {{ selectedGuest.guest }}</h2>
+            <p class="mt-[2px] flex items-center gap-[6px] text-sm text-[var(--muted)]">Room <b class="text-[var(--ink)] tabular-nums">{{ selectedGuest.room }}</b> {{ roomType(selectedGuest.room) }} <ArrowRight :size="14" aria-hidden="true" /> <b v-if="destinationRoom" class="text-[var(--plum)] tabular-nums">{{ destinationRoom }}</b><span v-else>new room</span></p>
+            <p class="mt-[2px] text-sm text-[var(--muted)]">Staying {{ formatDate(selectedGuest.checkIn) }} → {{ formatDate(selectedGuest.checkOut) }}</p>
+          </div>
+          <button type="button" class="rounded-sm p-1.5 text-[#84908f] hover:bg-[#f1f3ef]" aria-label="Close room transfer" @click="closeTransfer"><X :size="16" /></button>
+        </header>
+
+        <div class="px-[22px] py-[18px]">
+          <p class="text-sm font-semibold text-[var(--muted)]">New room</p>
+          <p class="mt-[2px] text-xs text-[#8c858f]">Vacant, clean rooms free for the guest’s whole remaining stay.</p>
+          <template v-if="vacantRooms.length">
+            <div v-if="sameTypeRooms.length" class="mt-[10px]">
+              <p class="text-xs font-semibold text-[var(--muted)]">Same type: {{ roomType(selectedGuest.room) }}</p>
+              <div class="mt-[6px] grid grid-cols-[repeat(auto-fill,minmax(96px,1fr))] gap-[8px]">
+              <button
+                v-for="room in sameTypeRooms"
+                :key="room"
+                type="button"
+                :aria-pressed="destinationRoom === room"
+                class="flex flex-col items-start rounded-sm border px-[12px] py-[8px] text-left transition-colors"
+                :class="destinationRoom === room ? 'border-[var(--plum)] bg-[var(--plum-soft)] text-[var(--plum)] ring-1 ring-[var(--plum)]' : 'border-[var(--line)] bg-white text-[var(--ink)] hover:border-[#c9b8d6]'"
+                @click="destinationRoom = room"
+              >
+                <span class="text-lg leading-tight font-bold tabular-nums">{{ room }}</span>
+                <span class="text-xs text-[var(--muted)]">{{ roomType(room) }}</span>
+              </button>
+              </div>
+            </div>
+            <div v-if="otherTypeRooms.length" class="mt-[12px]">
+              <p class="text-xs font-semibold text-[var(--muted)]">Other room types</p>
+              <div class="mt-[6px] grid grid-cols-[repeat(auto-fill,minmax(96px,1fr))] gap-[8px]">
+              <button
+                v-for="room in otherTypeRooms"
+                :key="room"
+                type="button"
+                :aria-pressed="destinationRoom === room"
+                class="flex flex-col items-start rounded-sm border px-[12px] py-[8px] text-left transition-colors"
+                :class="destinationRoom === room ? 'border-[var(--plum)] bg-[var(--plum-soft)] text-[var(--plum)] ring-1 ring-[var(--plum)]' : 'border-[var(--line)] bg-white text-[var(--ink)] hover:border-[#c9b8d6]'"
+                @click="destinationRoom = room"
+              >
+                <span class="text-lg leading-tight font-bold tabular-nums">{{ room }}</span>
+                <span class="text-xs text-[var(--muted)]">{{ roomType(room) }}</span>
+              </button>
+              </div>
+            </div>
+          </template>
+          <p v-else class="mt-[10px] rounded-sm bg-[#fbf0de] px-[12px] py-[10px] text-sm text-[#8a5306]">No vacant, clean room is free for this guest’s whole remaining stay.</p>
+
+          <label class="mt-[18px] block text-sm font-semibold text-[var(--muted)]">
+            Reason
+            <select v-model="transferReason" class="mt-[6px] block h-[40px] w-full rounded-sm border border-[var(--line)] bg-white px-[10px] text-sm font-normal text-[var(--ink)] focus:border-[var(--plum)] focus:shadow-[0_0_0_3px_var(--plum-soft)] focus:outline-none">
+              <option value="">Why is this guest moving?</option>
+              <option>Guest request</option>
+              <option>Room issue</option>
+              <option>Room upgrade</option>
+              <option>Operational reason</option>
+              <option>Other</option>
+            </select>
+          </label>
+          <label v-if="transferReason === 'Other'" class="mt-[10px] block text-sm font-semibold text-[var(--muted)]">
+            Transfer details
+            <input v-model="otherReason" class="mt-[6px] block h-[40px] w-full rounded-sm border border-[var(--line)] bg-white px-[10px] text-sm font-normal text-[var(--ink)] focus:border-[var(--plum)] focus:shadow-[0_0_0_3px_var(--plum-soft)] focus:outline-none" placeholder="Why is the guest moving?" />
+          </label>
+          <p v-if="transferError" role="alert" class="mt-[10px] flex items-center gap-[6px] text-sm text-[#a25454]"><CircleAlert :size="14" aria-hidden="true" /> {{ transferError }}</p>
         </div>
-      </div>
-    </section>
+
+        <footer class="flex flex-col gap-[10px] border-t border-[var(--line)] px-[22px] py-[14px] sm:flex-row sm:items-center sm:justify-between">
+          <p class="text-xs text-[#8c858f]">Room {{ selectedGuest.room }} goes to housekeeping as dirty, and the bell desk gets a task to move the luggage.</p>
+          <div class="flex shrink-0 gap-[8px]">
+            <button type="button" class="h-[40px] rounded-sm border border-[var(--line)] bg-white px-[14px] text-sm hover:bg-[var(--canvas)]" @click="closeTransfer">Cancel</button>
+            <button type="button" class="inline-flex h-[40px] items-center gap-[6px] rounded-sm bg-[var(--plum)] px-[16px] text-sm font-semibold text-white hover:enabled:bg-[#4a0a66] disabled:cursor-not-allowed disabled:opacity-45" :disabled="!destinationRoom || !transferReason || (transferReason === 'Other' && !otherReason.trim())" @click="transferGuest"><DoorOpen :size="16" aria-hidden="true" /> Move guest</button>
+          </div>
+        </footer>
+      </section>
+    </div>
   </section>
 </template>

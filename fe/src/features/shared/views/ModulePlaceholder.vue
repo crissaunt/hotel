@@ -56,9 +56,9 @@ function pageTitle(value: string) {
 <template>
   <section class="mx-auto flex min-h-[58vh] max-w-[520px] flex-col items-center justify-center px-5 text-center">
     <div class="flex size-12 items-center justify-center rounded-full border border-[#e5e9e2] bg-white text-[#75877a]"><Construction :size="20" :stroke-width="1.6" /></div>
-    <p class="eyebrow mt-5">CTHM Hotel · {{ moduleSection }}</p>
-    <h1 class="mt-2 font-serif text-[30px] tracking-[-0.03em] text-[#26353d]">{{ moduleName }}</h1>
-    <p class="mt-2 max-w-[340px] text-[12px] leading-5 text-[#78858a]">This workspace is being prepared. Room operations are ready to explore in the Rooms module.</p>
-    <RouterLink to="/rooms" class="mt-6 inline-flex items-center gap-2 rounded-md border border-[#e2e5df] bg-white px-3 py-2 text-[11px] font-medium text-[#69489a] hover:bg-[#f7f8f5]"><ArrowLeft :size="14" /> Return to rooms</RouterLink>
+    <p class="text-sm leading-[1.4] font-medium text-[#675e70] mt-5">CTHM Hotel · {{ moduleSection }}</p>
+    <h1 class="mt-2 font-serif text-3xl tracking-[-0.03em] text-[#26353d]">{{ moduleName }}</h1>
+    <p class="mt-2 max-w-[340px] text-xs leading-5 text-[#78858a]">This workspace is being prepared. Room operations are ready to explore in the Rooms module.</p>
+    <RouterLink to="/rooms" class="mt-6 inline-flex items-center gap-2 rounded-md border border-[#e2e5df] bg-white px-3 py-2 text-xs font-medium text-[#69489a] hover:bg-[#f7f8f5]"><ArrowLeft :size="14" /> Return to rooms</RouterLink>
   </section>
 </template>
