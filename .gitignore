@@ -2,3 +2,8 @@ problem.md
 Dissertation-Sasika Thiranga.pdf
 diagrams
 diagrams\level-0-context.svg
+# local session scratch and runtime output
+.superpowers/
+Claude outputs/
+be/storage/framework/php-temp/
+fe/.env
