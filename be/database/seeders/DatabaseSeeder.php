@@ -2,24 +2,19 @@
 
 namespace Database\Seeders;
 
-use App\Models\User;
-use Illuminate\Database\Console\Seeds\WithoutModelEvents;
 use Illuminate\Database\Seeder;
 
 class DatabaseSeeder extends Seeder
 {
-    use WithoutModelEvents;
-
-    /**
-     * Seed the application's database.
-     */
     public function run(): void
     {
-        // User::factory(10)->create();
+        // The admin login is created only when ADMIN_* values are set, so the demo seed still runs without them.
+        if (env('ADMIN_EMAIL') && env('ADMIN_NAME') && strlen((string) env('ADMIN_PASSWORD')) >= 8) {
+            $this->call(AdminAccountSeeder::class);
+        }
 
-        User::factory()->create([
-            'name' => 'Test User',
-            'email' => 'test@example.com',
-        ]);
+        $this->call(FrontOfficeDemoSeeder::class);
+        // Five sample records for each Front Office Setup list (rooms, room types, amenities, rates, inclusions).
+        $this->call(AdminSetupDemoSeeder::class);
     }
 }
