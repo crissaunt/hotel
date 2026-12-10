@@ -82,7 +82,7 @@ const allNavigation = [
       { label: 'Rooms', icon: BedDouble, to: '/rooms' },
       { label: 'Housekeeping', icon: SprayCan, to: '/housekeeping' },
       { label: 'Front Desk', icon: ClipboardList, to: '/front-desk' },
-      { label: 'Calendar', icon: CalendarDays, to: '/calendar' },
+      { label: 'Room Calendar', icon: CalendarDays, to: '/calendar' },
       { label: 'Bookings', icon: BookMarked, to: '/bookings' },
       { label: 'Room transfer', icon: DoorOpen, to: '/room-transfers' },
       { label: 'Bell desk', icon: ConciergeBell, to: '/bell-desk' },
