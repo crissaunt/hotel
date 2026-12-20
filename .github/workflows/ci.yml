@@ -22,8 +22,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # composer.lock needs PHP 8.4+ (Pest 5 and Symfony 8). 8.5 matches the
-      # workflow GitHub suggested, and all tests pass on it.
+      # Works whether the Laravel app is at the top of the repo or in a
+      # subfolder (such as hotel/): it looks for the "artisan" file.
+      - name: Find the Laravel app
+        id: app
+        run: |
+          echo "Top level of the repo:"; ls -la
+          file=$(git ls-files | grep -E '(^|/)artisan$' | head -1)
+          if [ -z "$file" ]; then
+            echo "::error::No Laravel app (artisan file) is committed in this repo. Files committed:"
+            git ls-files | head -100
+            exit 1
+          fi
+          dir=$(dirname "$file")
+          echo "Laravel app found in: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      # composer.lock needs PHP 8.4+ (Pest 5 and Symfony 8). All tests pass on 8.5.
       - uses: shivammathur/setup-php@v2
         with:
           php-version: "8.5"
@@ -31,27 +46,73 @@ jobs:
           coverage: none
           tools: composer:v2
 
-      - name: Show PHP version
-        run: php -v
-
       - name: Cache Composer packages
         uses: actions/cache@v4
         with:
           path: ~/.composer/cache/files
-          key: composer-${{ runner.os }}-${{ hashFiles('composer.lock') }}
+          key: composer-${{ runner.os }}-${{ hashFiles('**/composer.lock') }}
           restore-keys: composer-${{ runner.os }}-
 
-      - name: Copy .env
-        run: cp .env.example .env
+      - name: Create .env
+        working-directory: ${{ steps.app.outputs.dir }}
+        run: |
+          if [ -f .env.example ]; then
+            cp .env.example .env
+          else
+            echo "No .env.example committed, writing a minimal .env"
+            printf 'APP_NAME=Laravel\nAPP_ENV=testing\nAPP_KEY=\nAPP_DEBUG=true\nDB_CONNECTION=sqlite\n' > .env
+          fi
 
       - name: Install dependencies
+        working-directory: ${{ steps.app.outputs.dir }}
         run: composer install --no-interaction --no-progress --prefer-dist
 
       - name: Generate app key
+        working-directory: ${{ steps.app.outputs.dir }}
         run: php artisan key:generate
 
-      # phpunit.xml already points the tests at an in-memory SQLite database,
-      # so no database server is needed. tests/Concurrency is not in a
-      # test suite and needs PostgreSQL, so it does not run here.
+      # phpunit.xml points the tests at an in-memory SQLite database, so no
+      # database server is needed.
       - name: Run tests
+        working-directory: ${{ steps.app.outputs.dir }}
         run: php artisan test --compact
+
+  frontend:
+    name: Vue type-check and build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Looks for a committed package.json that uses Vue (for example fe/).
+      - name: Find the Vue app
+        id: app
+        run: |
+          dir=""
+          for f in $(git ls-files | grep -E '(^|/)package\.json$'); do
+            if grep -q '"vue"' "$f"; then dir=$(dirname "$f"); break; fi
+          done
+          if [ -z "$dir" ]; then
+            echo "::notice::No Vue app committed in this repo, skipping the frontend build."
+          else
+            echo "Vue app found in: $dir"
+          fi
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      # package.json engines: ^22.18.0 || >=24.12.0
+      - uses: actions/setup-node@v4
+        if: steps.app.outputs.dir != ''
+        with:
+          node-version: "24"
+
+      - name: Install dependencies
+        if: steps.app.outputs.dir != ''
+        working-directory: ${{ steps.app.outputs.dir }}
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+
+      # "build" runs vue-tsc (type-check) and vite build together.
+      - name: Type-check and build
+        if: steps.app.outputs.dir != ''
+        working-directory: ${{ steps.app.outputs.dir }}
+        run: npm run build
