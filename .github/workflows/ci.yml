@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api:
+    name: Laravel API tests
+    runs-on: ubuntu-latest
+
+    # The Laravel app lives in hotel/, not at the repository root.
+    defaults:
+      run:
+        working-directory: hotel
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # composer.lock needs PHP 8.4+ (Pest 5 and Symfony 8).
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          extensions: mbstring, pdo_sqlite, sqlite3, bcmath, intl
+          coverage: none
+          tools: composer:v2
+
+      - name: Cache Composer packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.composer/cache/files
+          key: composer-${{ runner.os }}-${{ hashFiles('hotel/composer.lock') }}
+          restore-keys: composer-${{ runner.os }}-
+
+      - name: Copy .env
+        run: cp .env.example .env
+
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Generate app key
+        run: php artisan key:generate
+
+      # phpunit.xml already points the tests at an in-memory SQLite database,
+      # so no database server is needed. tests/Concurrency is not in a
+      # test suite and needs PostgreSQL, so it does not run here.
+      - name: Run tests
+        run: php artisan test --compact
+
+  frontend:
+    name: Vue type-check and build
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: fe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # package.json engines: ^22.18.0 || >=24.12.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: fe/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      # "build" runs vue-tsc (type-check) and vite build together.
+      - name: Type-check and build
+        run: npm run build
