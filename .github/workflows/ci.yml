@@ -19,11 +19,6 @@ jobs:
     name: Laravel API tests
     runs-on: ubuntu-latest
 
-    # The Laravel app lives in hotel/, not at the repository root.
-    defaults:
-      run:
-        working-directory: hotel
-
     steps:
       - uses: actions/checkout@v4
 
@@ -43,7 +38,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.composer/cache/files
-          key: composer-${{ runner.os }}-${{ hashFiles('hotel/composer.lock') }}
+          key: composer-${{ runner.os }}-${{ hashFiles('composer.lock') }}
           restore-keys: composer-${{ runner.os }}-
 
       - name: Copy .env
@@ -60,28 +55,3 @@ jobs:
       # test suite and needs PostgreSQL, so it does not run here.
       - name: Run tests
         run: php artisan test --compact
-
-  frontend:
-    name: Vue type-check and build
-    runs-on: ubuntu-latest
-
-    defaults:
-      run:
-        working-directory: fe
-
-    steps:
-      - uses: actions/checkout@v4
-
-      # package.json engines: ^22.18.0 || >=24.12.0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: fe/package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
-      # "build" runs vue-tsc (type-check) and vite build together.
-      - name: Type-check and build
-        run: npm run build
